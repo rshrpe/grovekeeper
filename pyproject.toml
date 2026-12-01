@@ -5,9 +5,9 @@ description = "Consent-gated, per-worktree Graphify graphs and shared Obsidian p
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 dependencies = [
-    "graphifyy[mcp,sql]==0.9.93",
+    "graphifyy[mcp,sql]==0.9.124",
     "mcp==2.3.0",
     "certifi>=2026.10.19",
 ]

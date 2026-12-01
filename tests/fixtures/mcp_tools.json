@@ -15,6 +15,11 @@
           },
           "type": "array"
         },
+        "demote_docs": {
+          "default": true,
+          "description": "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted.",
+          "type": "boolean"
+        },
         "depth": {
           "default": 3,
           "description": "Traversal depth (1-6)",
@@ -37,6 +42,13 @@
           "description": "Natural language question or keyword search",
           "type": "string"
         },
+        "seeds": {
+          "description": "Optional explicit start nodes (node id, unique label, or file path), like `graphify query --seed`. Skips keyword matching; a value that does not resolve to exactly one node is reported, never guessed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "token_budget": {
           "default": 2000,
           "description": "Max output tokens",
@@ -50,6 +62,44 @@
       "type": "object"
     },
     "name": "query_graph"
+  },
+  {
+    "description": "Reverse traversal: list the nodes that would be impacted by changing a node (callers, importers, referencing files). Like `graphify affected`.",
+    "input_schema": {
+      "properties": {
+        "allow_once": {
+          "default": false,
+          "description": "Explicit permission for this operation only, not enrollment. Session off always wins.",
+          "type": "boolean"
+        },
+        "depth": {
+          "default": 2,
+          "description": "Reverse traversal depth",
+          "type": "integer"
+        },
+        "project_path": {
+          "description": "Required exact absolute canonical Git worktree root; never a subdirectory or default checkout.",
+          "type": "string"
+        },
+        "relations": {
+          "description": "Optional relation filter; defaults to the same set as the CLI",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target": {
+          "description": "Node id, unique label, or file path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "project_path"
+      ],
+      "type": "object"
+    },
+    "name": "affected"
   },
   {
     "description": "Get full details for a specific node by label or ID.",
@@ -79,6 +129,40 @@
       "type": "object"
     },
     "name": "get_node"
+  },
+  {
+    "description": "Return the text of a Markdown section (a heading node, with its subsections) or a whole Markdown page, read from the source file. Use it instead of opening the .md file after query_graph or get_node lands on a heading.",
+    "input_schema": {
+      "properties": {
+        "allow_once": {
+          "default": false,
+          "description": "Explicit permission for this operation only, not enrollment. Session off always wins.",
+          "type": "boolean"
+        },
+        "label": {
+          "description": "Heading label, node ID, or 'path/file.md::Heading' when several files share the heading",
+          "type": "string"
+        },
+        "max_chars": {
+          "default": 8000,
+          "description": "Cap on returned characters",
+          "type": "integer"
+        },
+        "node_id": {
+          "description": "Alias for label (node id)",
+          "type": "string"
+        },
+        "project_path": {
+          "description": "Required exact absolute canonical Git worktree root; never a subdirectory or default checkout.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project_path"
+      ],
+      "type": "object"
+    },
+    "name": "get_section"
   },
   {
     "description": "Get all direct neighbors of a node with edge details.",
@@ -199,7 +283,7 @@
     "name": "graph_stats"
   },
   {
-    "description": "Find the shortest path between two concepts in the knowledge graph. Follows stored edge direction by default; set undirected=true to ignore it.",
+    "description": "Find the shortest path between two concepts in the knowledge graph. Follows stored edge direction by default; set undirected=true to ignore it. Ends with the path's confidence, which is that of its weakest hop.",
     "input_schema": {
       "properties": {
         "allow_once": {
@@ -238,6 +322,37 @@
       "type": "object"
     },
     "name": "shortest_path"
+  },
+  {
+    "description": "Detect circular import dependencies at the file level (shortest cycles first).",
+    "input_schema": {
+      "properties": {
+        "allow_once": {
+          "default": false,
+          "description": "Explicit permission for this operation only, not enrollment. Session off always wins.",
+          "type": "boolean"
+        },
+        "max_cycle_length": {
+          "default": 5,
+          "description": "Maximum cycle length to report",
+          "type": "integer"
+        },
+        "project_path": {
+          "description": "Required exact absolute canonical Git worktree root; never a subdirectory or default checkout.",
+          "type": "string"
+        },
+        "top_n": {
+          "default": 20,
+          "description": "Maximum number of cycles to return",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "project_path"
+      ],
+      "type": "object"
+    },
+    "name": "import_cycles"
   },
   {
     "description": "List open GitHub PRs with CI status, review state, and graph impact (which communities each PR touches, blast radius). Use this before starting work to check if a PR already covers the area you're about to change.",

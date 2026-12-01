@@ -8,7 +8,7 @@ from graphify_worktree.errors import GraphError
 
 # Upstream's own extraction output for a monorepo that imports both the stdlib
 # `logging` module and a workspace package `@jo/logging`. Re-running
-# build_from_json on it merges `logging` into `jo_logging` (graphifyy 0.9.93
+# build_from_json on it merges `logging` into `jo_logging` (graphifyy 0.9.93 to 0.9.124,
 # Pass 2b ghost merge), although upstream published and clustered both.
 GRAPH = {
     "directed": False, "multigraph": False, "graph": {},

@@ -40,7 +40,7 @@ def test_a_healthy_installation_reports_everything_and_no_findings(repo, harness
     monkeypatch.setenv("WORKTREE_KNOWLEDGE_OBSIDIAN_CLI", sys.executable)
     report = run(capsys, repo)
     assert report["package"]["grovekeeper"] and report["pins"]["graphifyy"] == {
-        "pinned": "0.9.93", "installed": "0.9.93", "ok": True}
+        "pinned": "0.9.124", "installed": "0.9.124", "ok": True}
     for name in ("claude", "codex", "omp"):
         entry = report["harnesses"][name]
         assert entry["present"] and entry["mcp"]["registered"] and entry["mcp"]["this_installation"], name
@@ -77,7 +77,7 @@ def test_problems_become_findings(repo, harnesses, capsys, monkeypatch, tmp_path
     (tmp_path / "repo").rename(tmp_path / "moved")
     report = run(capsys, tmp_path / "moved")
     text = "\n".join(report["findings"])
-    for expected in ("graphifyy 0.9.94 is installed but 0.9.93 is pinned", "memory_vault", "symlink",
+    for expected in ("graphifyy 0.9.94 is installed but 0.9.124 is pinned", "memory_vault", "symlink",
                      "Obsidian CLI", "omp: the graphify MCP server runs /elsewhere/mcp",
                      "codex: the graphify MCP server is not registered", "WORKTREE_KNOWLEDGE_GENERAL_MEMORY",
                      "relocated"):

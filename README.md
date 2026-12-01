@@ -17,7 +17,7 @@ It wraps upstream Graphify rather than replacing it. What it adds:
 ## Prerequisites
 
 - macOS or Linux for graphs and memory (POSIX `fcntl` locks and Git hook shims; `export --open` is macOS-tested). Retirement currently requires Linux's `/etc/machine-id`; an absent host identity fails closed.
-- Python ≥ 3.11 (uv installs 3.12 by default)
+- Python ≥ 3.11.5 (uv installs 3.12 by default)
 - Git ≥ 2.31 (`rev-parse --path-format=absolute`); retirement requires Git ≥ 2.36 for NUL-delimited worktree enumeration.
 - [uv](https://docs.astral.sh/uv/)
 - For Obsidian features: [Obsidian](https://obsidian.md) with its native CLI enabled (the CLI is expected at `~/.local/bin/obsidian` unless `obsidian_cli` in the [configuration file](#configuration) or `WORKTREE_KNOWLEDGE_OBSIDIAN_CLI` says otherwise)
@@ -53,7 +53,7 @@ The skill is an operational guard on the managed tools, not a filesystem sandbox
 
 - **Memory identity is per clone and per machine.** A repository's memory namespace is derived from the absolute path of its common Git directory. Worktrees of one clone share notes. A second clone, or the same repository at a different path or on another machine, gets a separate namespace. If two engineers sync one Engineering vault, each sees the other's notes rejected as "belongs to another repository".
 - **Git hooks reference the installed environment.** `graphify-worktree hooks install` (explicit, per repository) writes shims under `.git/graphify-worktree-hooks` for the four event hooks and for the hooks your original hooks directory already has. They call this tool's Python and its `hooks.py` by absolute path. If the uv tool environment disappears or moves, or its Python minor version changes, the shims fall back to running only your original hook: Git keeps working, but graph invalidation hints stop until you run `hooks install` again. Hooks added to your original directory after installation are not forwarded until you re-run `hooks install`; `hooks status` lists them as `unforwarded`. **If the repository itself moves or is renamed,** Git looks for hooks at the old absolute path, finds none and runs none of them, your own included. `hooks status` then reports `relocated` (exit 1); run `hooks install` to re-home the shims (your original hooks run again) or `hooks uninstall` to restore your original setting. Installs made by earlier versions shim every hook and have no fallback, so reinstall them with `hooks uninstall` then `hooks install`.
-- Upstream versions are pinned exactly (`graphifyy[mcp,sql]==0.9.93`, `mcp==2.3.0`). Some upstream APIs this package uses are private, so graph commands and the MCP server refuse to start on any other version. `recall`, `nudge`, `doctor`, `--version` and the metadata-only `retire` commands skip that check.
+- Upstream versions are pinned exactly (`graphifyy[mcp,sql]==0.9.124`, `mcp==2.3.0`). Some upstream APIs this package uses are private, so graph commands and the MCP server refuse to start on any other version. `recall`, `nudge`, `doctor`, `--version` and the metadata-only `retire` commands skip that check.
 
 ## Configuration
 

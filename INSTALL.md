@@ -34,7 +34,7 @@ From the checkout (keep it in place afterwards; the skill is linked from it):
 
 Options, all through the environment:
 
-- `WORKTREE_KNOWLEDGE_PYTHON` sets the Python for the tool environment (default `3.12`; any version ≥ 3.11).
+- `WORKTREE_KNOWLEDGE_PYTHON` sets the Python for the tool environment (default `3.12`; any version ≥ 3.11.5).
 - `WORKTREE_KNOWLEDGE_BACKUP_DIR` sets where to keep copies of replaced files (default `~/.local/share/grovekeeper/backups/<UTC timestamp>`).
 - `WORKTREE_KNOWLEDGE_SKILL_DIR` sets where to link the skill (default `~/.agents/skills/worktree-knowledge`).
 - `UV_TOOL_DIR` / `UV_TOOL_BIN_DIR` are uv's own locations for tool environments and executables.
