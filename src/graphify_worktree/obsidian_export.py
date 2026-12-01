@@ -79,7 +79,7 @@ def export(root, output, scratch, *, wiki=False):
         labels = {int(key): value for key, value in artifacts.load_json(output / ".graphify_labels.json").items()}
     except (KeyError, TypeError, ValueError) as error:
         raise GraphError(f"graph analysis artifacts are incomplete ({error!r}); refresh the graph") from error
-    graph = upstream.build_graph(data)
+    graph = upstream.load_graph(data)
     provenance = artifacts.load_json(output / artifacts.PROVENANCE)
     articles = None
     with export_state.staging(vault) as staged:

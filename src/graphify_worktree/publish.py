@@ -27,12 +27,19 @@ def refresh(root, output, scratch, requested_scope, *, authorize=None):
     if not isinstance(scope, str):
         raise GraphError("saved provenance scope is invalid; pass --scope to choose one")
     scoped = resolve_scope(root, scope)
+    # Nothing below is published until every check passes; say so only when
+    # there is a previous graph to keep.
+    retained = "; previous graph retained" if (output / "graph.json").exists() else ""
     before = snapshot(root, scoped, scratch)
     if not before["manifest"]:
-        raise GraphError("scope has no supported code files; previous graph retained")
-    staged, build = _extract(root, output, scoped, scratch, before, None if adopting else saved)
+        raise GraphError("scope has no supported code files" + retained)
+    try:
+        staged, build = _extract(root, output, scoped, scratch, before, None if adopting else saved)
+    except GraphError as error:
+        error.args = (f"{error}{retained}",)
+        raise
     if before != snapshot(root, scoped, scratch):
-        raise GraphError("sources, HEAD, branch or scope changed during extraction; previous graph retained")
+        raise GraphError("sources, HEAD, branch or scope changed during extraction" + retained)
     if authorize is not None:
         authorize()
     extracted_at = datetime.now(timezone.utc)

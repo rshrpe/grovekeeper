@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed: graphs that upstream's dedup would change on reload
+- **The report and Obsidian export load `graph.json` as written.** They used `build_from_json`, which reruns upstream's dedup. That pass is not idempotent on its own output: in a monorepo with a `@jo/logging` package it folded the external `logging` node into the package, and the report then failed with `KeyError('logging')` against communities computed on the original graph. The graph is now loaded with `graphify.paths.load_node_link_graph`, so the published `graph.json`, its communities and `GRAPH_REPORT.md` describe the same nodes. Community members missing from `graph.json` are now named in the error instead of failing inside report generation.
+- **Failed builds say what failed and only claim a retained graph when there is one.** Incomplete-output errors name the exception type and message (for example `KeyError: 'logging'`), and "previous graph retained" is added only when a previous `graph.json` exists.
+
 ### Changed: smaller memory results and a note word limit
 - **Search results are snippets without provenance.** `memory_search` (and `memory search`) results keep `id`, `status`, `kind`, `title`, `path`, applicability, `scope`, `freshness` and the snippet, but no longer carry `provenance`; read it with `memory_get`. On four real notes a search went from about 7,900 to 4,100 characters, and a read from 5,300 to 3,200.
 - **`memory_get` leaves out the metadata block by default.** It returns the content, provenance and applicability; the `metadata` block (which repeats the provenance and holds the full audit history) needs the new `include_audit: true` (CLI `--include-audit`). Write results are unchanged.

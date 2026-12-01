@@ -99,10 +99,17 @@ def release_stat_index(scratch):
 
 # Analysis, report and export ----------------------------------------------
 
-def build_graph(data):
-    from graphify.build import build_from_json
+def load_graph(data):
+    """The graph a graph.json describes, node for node.
 
-    return build_from_json(data, directed=bool(data.get("directed", False)))
+    Not build_from_json: that reruns the dedup passes, which are not idempotent
+    on upstream's own output (Pass 2b can merge an external `logging` node into
+    a package labelled `@jo/logging`), so the result would no longer match the
+    node set the saved communities were computed on.
+    """
+    from graphify.paths import load_node_link_graph
+
+    return load_node_link_graph(data)
 
 
 def label_communities(graph, communities):
