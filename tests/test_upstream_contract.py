@@ -28,7 +28,7 @@ SIGNATURES = [
     ("graphify.serve", "_filter_graph_by_context", ["G", "context_filters"]),
     ("graphify.serve", "_filter_blank_stdin", []),
     ("graphify.cli", "_bash_invokes_search", ["cmd_str"]),
-    ("graphify.build", "build_from_json", ["extraction", "*", "directed"]),
+    ("graphify.paths", "load_node_link_graph", ["path_or_data"]),
     ("graphify.cluster", "label_communities_by_hub", ["G", "communities"]),
     ("graphify.analyze", "suggest_questions", ["G", "communities", "community_labels"]),
     ("graphify.analyze", "god_nodes", ["G"]),
@@ -108,7 +108,7 @@ def test_extract_writes_what_extract_export_and_incremental_read(extracted):
 
 @pytest.mark.integration
 def test_report_still_suggests_the_command_extract_rewrites(extracted):
-    graph = upstream.build_graph(json.loads((extracted / "graph.json").read_text()))
+    graph = upstream.load_graph(json.loads((extracted / "graph.json").read_text()))
     analysis = json.loads((extracted / ".graphify_analysis.json").read_text())
     communities = {int(key): members for key, members in analysis["communities"].items()}
     labels = upstream.label_communities(graph, communities)
@@ -120,7 +120,7 @@ def test_report_still_suggests_the_command_extract_rewrites(extracted):
 
 @pytest.mark.integration
 def test_obsidian_export_writes_the_manifest_canvas_paging_reads(extracted, tmp_path):
-    graph = upstream.build_graph(json.loads((extracted / "graph.json").read_text()))
+    graph = upstream.load_graph(json.loads((extracted / "graph.json").read_text()))
     analysis = json.loads((extracted / ".graphify_analysis.json").read_text())
     communities = {int(key): members for key, members in analysis["communities"].items()}
     upstream.to_obsidian(graph, communities, str(tmp_path), community_labels=upstream.label_communities(graph, communities))

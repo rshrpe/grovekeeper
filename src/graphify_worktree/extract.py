@@ -17,7 +17,7 @@ def run_graphify(arguments, scoped):
         stdout=sys.stderr,
     )
     if result.returncode:
-        raise GraphError(f"Graphify {arguments[0]} failed (exit {result.returncode}); previous graph retained")
+        raise GraphError(f"Graphify {arguments[0]} failed (exit {result.returncode})")
 
 
 def _report(staged, root, scoped, before):
@@ -44,8 +44,12 @@ def _report(staged, root, scoped, before):
 
     rebase(data)
     analysis = artifacts.load_json(staged / ".graphify_analysis.json")
-    graph = upstream.build_graph(data)
+    graph = upstream.load_graph(data)
     communities = {int(key): members for key, members in analysis["communities"].items()}
+    missing = [member for members in communities.values() for member in members if member not in graph]
+    if missing:
+        raise GraphError(f"Graphify analysis names {len(missing)} node(s) absent from graph.json, "
+                         f"first {', '.join(map(repr, missing[:5]))}")
     labels = upstream.label_communities(graph, communities)
     questions = upstream.suggest_questions(graph, communities, labels)
     report = upstream.generate_report(
@@ -86,5 +90,5 @@ def extract(root, scoped, scratch, before, *, incremental=False, keep_raw=False)
         _report(staged, root, scoped, before)
     except (KeyError, TypeError, ValueError) as error:
         # Malformed upstream output is a failed build, not a bug in this package.
-        raise GraphError(f"Graphify output is incomplete ({error!r}); previous graph retained") from error
+        raise GraphError(f"Graphify output is incomplete ({type(error).__name__}: {error})") from error
     return staged
