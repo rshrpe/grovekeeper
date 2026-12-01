@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed: graphifyy 0.9.124
+- **Pinned `graphifyy[mcp,sql]==0.9.124`** (was 0.9.93); the lock adds pyyaml 6.0.4. Every private upstream touchpoint in `test_upstream_contract.py` still matches.
+- **Python ≥ 3.11.5 is required** (was 3.11), because upstream raised its floor to clear soupsieve advisories.
+- **Three more MCP tools are proxied:** `affected` (reverse dependencies of a node), `import_cycles` and `get_section` (a Markdown section read from its source file, confined to the worktree). `query_graph` gains `seeds` and `demote_docs`. All go through the same consent and freshness gates as the other graph tools.
+- **YAML files count as code.** Code-only graphs and the freshness manifest now include `.yaml`/`.yml`, so the first rebuild after upgrading reports changed sources. Upstream also bumped its AST cache schema, so that rebuild is a full extraction.
+
 ### Fixed: graphs that upstream's dedup would change on reload
 - **The report and Obsidian export load `graph.json` as written.** They used `build_from_json`, which reruns upstream's dedup. That pass is not idempotent on its own output: in a monorepo with a `@jo/logging` package it folded the external `logging` node into the package, and the report then failed with `KeyError('logging')` against communities computed on the original graph. The graph is now loaded with `graphify.paths.load_node_link_graph`, so the published `graph.json`, its communities and `GRAPH_REPORT.md` describe the same nodes. Community members missing from `graph.json` are now named in the error instead of failing inside report generation.
 - **Failed builds say what failed and only claim a retained graph when there is one.** Incomplete-output errors name the exception type and message (for example `KeyError: 'logging'`), and "previous graph retained" is added only when a previous `graph.json` exists.

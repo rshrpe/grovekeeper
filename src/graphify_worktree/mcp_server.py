@@ -1,4 +1,4 @@
-"""Consent-gated stdio adapter for the pinned Graphify 0.9.93/MCP 2 server."""
+"""Consent-gated stdio adapter for the pinned Graphify 0.9.124/MCP 2 server."""
 
 import asyncio
 from concurrent.futures import TimeoutError as FutureTimeout

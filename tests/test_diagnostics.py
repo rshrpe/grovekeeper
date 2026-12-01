@@ -53,7 +53,7 @@ def test_upstream_handler_timeout_withholds_the_result():
 def test_version_line_names_the_package_and_both_pins():
     line = upstream.version_line("graphify-worktree")
     assert line.startswith("graphify-worktree (grovekeeper ")
-    assert "graphifyy 0.9.93 (pinned 0.9.93)" in line and "mcp 2.3.0 (pinned 2.3.0)" in line
+    assert "graphifyy 0.9.124 (pinned 0.9.124)" in line and "mcp 2.3.0 (pinned 2.3.0)" in line
 
 
 @pytest.mark.integration

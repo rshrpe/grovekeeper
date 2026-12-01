@@ -2,6 +2,8 @@
 
 tests/fixtures/mcp_tools.json was captured from the pre-package live server
 (and matched the packaged server byte for byte) on 2026-10-21.
+Refreshed for graphifyy 0.9.124 on 2026-12-01: upstream added affected, get_section
+and import_cycles and the query_graph arguments demote_docs and seeds.
 """
 import asyncio
 import json

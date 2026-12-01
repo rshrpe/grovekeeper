@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from graphify_worktree.errors import UpstreamVersionError
 
 
-PINS = {"graphifyy": "0.9.93", "mcp": "2.3.0"}
+PINS = {"graphifyy": "0.9.124", "mcp": "2.3.0"}
 
 
 def assert_versions():

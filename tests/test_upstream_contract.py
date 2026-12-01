@@ -1,4 +1,4 @@
-"""The private upstream touchpoints and data formats this package relies on (graphifyy 0.9.93).
+"""The private upstream touchpoints and data formats this package relies on (graphifyy 0.9.124).
 
 Run this first after changing PINS: a failure names the exact touchpoint that
 moved, before any smoke fails somewhere downstream of it.
