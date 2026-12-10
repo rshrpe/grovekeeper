@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added: Antigravity CLI as a fourth harness
+- **Detected by `~/.gemini`**, skipped when it is absent, like the other harnesses. Claude Code, Codex and OMP wiring is unchanged.
+- **MCP:** `mcpServers.graphify` in `~/.gemini/config/mcp_config.json` with `command` and `"timeoutSeconds": 600` (Antigravity's defaults are 180 s per call and 300 s to connect; the key replaces both). Other servers and keys (`disabled`, `env`, ...) are kept, the file is backed up before a rewrite, and uninstall removes only the `graphify` entry.
+- **Rules:** the section goes into `~/.gemini/AGENTS.md`. When that file is a symlink to another rules file the installer manages (such as `~/.codex/AGENTS.md`), it is left alone, so the section is not written twice and the link stays. A link to any other file under HOME is edited at its target; a dangling link or one leaving HOME is reported and skipped. Uninstall mirrors this.
+- **Session-start recall:** with `WORKTREE_KNOWLEDGE_SESSION_RECALL=1`, a `SessionStart` handler under the hook name `grovekeeper` in `~/.gemini/config/hooks.json` (other hook names such as `orca-status` are kept) runs the new `graphify-worktree recall --format antigravity`. It takes the directory from the payload's `cwd`, reads stdin only until one JSON value is complete (at most one second), and prints `{"injectSteps": [{"systemMessage": {"systemMessage": ...}}]}`, or `{}` when silent. Plain `recall` output is unchanged.
+- **No nudge for Antigravity:** its `PreToolUse` output is a required permission decision with no advisory-context field, and its tool names differ (`read_file`, `run_command`, `call_mcp_tool`). `WORKTREE_KNOWLEDGE_NUDGE=1` reports it as not supported there.
+- **Skill:** no extra link; `agy` 1.5.28 lists skills from `~/.agents/skills`.
+- **`doctor`** reports Antigravity's MCP entry (with `disabled` and `timeout_seconds`) and recall hook, with findings for a missing, foreign, disabled or short-timeout registration and for a recall hook whose executable is missing.
+- **Memory:** `recorded_by` accepts `antigravity`. This adds one value to the `recorded_by` enum of `memory_save`, `memory_accept`, `memory_supersede` and `memory_verify` (`tests/fixtures/mcp_tools.json` updated); earlier versions reject notes recorded this way.
+
 ### Changed: graphifyy 0.9.124
 - **Pinned `graphifyy[mcp,sql]==0.9.124`** (was 0.9.93); the lock adds pyyaml 6.0.4. Every private upstream touchpoint in `test_upstream_contract.py` still matches.
 - **Python ≥ 3.11.5 is required** (was 3.11), because upstream raised its floor to clear soupsieve advisories.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install grovekeeper as a uv tool, then register it with Claude Code,
-# Codex and OMP. See INSTALL.md for backup coverage and the required manual copies.
+# Codex, OMP and Antigravity. See INSTALL.md for backup coverage and the required manual copies.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,4 +69,4 @@ uv tool install --force --reinstall-package grovekeeper --python "$PYTHON" --con
 rmdir "$BACKUP/bin" 2>/dev/null || true
 rmdir "$BACKUP" 2>/dev/null || true
 if [ -d "$BACKUP" ]; then echo "Backups: $BACKUP"; fi
-echo "Done. Restart Claude Code, Codex and OMP sessions so they reload the skill and MCP server."
+echo "Done. Restart Claude Code, Codex, OMP and Antigravity sessions so they reload the skill and MCP server."

@@ -570,6 +570,7 @@
             "omp",
             "claude",
             "codex",
+            "antigravity",
             "manual"
           ],
           "type": "string"
@@ -661,6 +662,7 @@
             "omp",
             "claude",
             "codex",
+            "antigravity",
             "manual"
           ],
           "type": "string"
@@ -719,6 +721,7 @@
             "omp",
             "claude",
             "codex",
+            "antigravity",
             "manual"
           ],
           "type": "string"
@@ -782,6 +785,7 @@
             "omp",
             "claude",
             "codex",
+            "antigravity",
             "manual"
           ],
           "type": "string"

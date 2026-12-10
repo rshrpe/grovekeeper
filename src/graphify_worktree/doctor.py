@@ -9,6 +9,7 @@ builds a graph or runs a program other than git, and always exits 0.
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import tomllib
 
@@ -70,8 +71,8 @@ def _locations(findings, reported=None):
     return locations
 
 
-def _mcp_command(name, home):
-    """The registered graphify MCP command, or None; ValueError/OSError for an unreadable file."""
+def _mcp_server(name, home):
+    """The registered graphify MCP entry, or None; ValueError/OSError for an unreadable file."""
     if name == "claude":
         path = home / ".claude.json"
         servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {}) if path.exists() else {}
@@ -79,10 +80,10 @@ def _mcp_command(name, home):
         path = home / ".codex/config.toml"
         servers = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {}) if path.exists() else {}
     else:
-        path = home / ".omp/agent/mcp.json"
+        path = home / (".omp/agent/mcp.json" if name == "omp" else harness.ANTIGRAVITY_MCP)
         servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {}) if path.exists() else {}
     server = servers.get(harness.SERVER)
-    return server.get("command") if isinstance(server, dict) else None
+    return server if isinstance(server, dict) else None
 
 
 def _hooks(name, home, findings):
@@ -104,6 +105,26 @@ def _hooks(name, home, findings):
     return report
 
 
+def _antigravity_hooks(home, findings):
+    path = home / harness.ANTIGRAVITY_HOOKS
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    report = {}
+    for spec in harness.HOOKS:
+        if not spec.antigravity:
+            continue
+        suffix = f"{harness.CLI_COMMAND} {spec.subcommand} --format antigravity"
+        groups = [group for group in data.values() if isinstance(group, dict)] if isinstance(data, dict) else []
+        handlers = [handler for group in groups if isinstance(group.get(spec.event), list)
+                    for handler in group[spec.event] if isinstance(handler, dict)]
+        ours = [str(handler["command"]) for handler in handlers if str(handler.get("command", "")).endswith(suffix)]
+        report[spec.subcommand] = {"registered": bool(ours), "commands": ours}
+        for command in ours:
+            executable = shlex.split(command)[0]
+            if not Path(executable).exists():
+                findings.append(f"antigravity: the {spec.label} hook runs {executable}, which does not exist")
+    return report
+
+
 def _harnesses(findings):
     home = Path.home()
     expected = Path(sys.executable).parent / harness.SERVER_COMMAND
@@ -114,7 +135,8 @@ def _harnesses(findings):
             continue
         entry = report[name] = {"present": True}
         try:
-            command = _mcp_command(name, home)
+            server = _mcp_server(name, home)
+            command = server.get("command") if server is not None else None
         except (OSError, ValueError) as error:
             entry["mcp"] = {"error": str(error)}
             findings.append(f"{name}: cannot read its MCP configuration: {error}")
@@ -125,12 +147,21 @@ def _harnesses(findings):
                 findings.append(f"{name}: the graphify MCP server is not registered; run ./install.sh")
             elif not here:
                 findings.append(f"{name}: the graphify MCP server runs {command}, not this installation's {expected}")
-        if name in harness.HOOK_FILES:
+            if name == "antigravity" and server is not None:
+                timeout = server.get("timeoutSeconds")
+                entry["mcp"].update(disabled=server.get("disabled") is True, timeout_seconds=timeout)
+                if server.get("disabled") is True:
+                    findings.append("antigravity: the graphify MCP server is disabled in its mcp_config.json")
+                if not (isinstance(timeout, int) and (timeout < 0 or timeout >= harness.ANTIGRAVITY_TIMEOUT_SEC)):
+                    findings.append(f"antigravity: the graphify MCP timeoutSeconds is {timeout!r}, not "
+                                    f"{harness.ANTIGRAVITY_TIMEOUT_SEC}; graph tools may time out; run ./install.sh")
+        hook_file = harness.HOOK_FILES.get(name) or (harness.ANTIGRAVITY_HOOKS if name == "antigravity" else None)
+        if hook_file is not None:
             try:
-                entry["hooks"] = _hooks(name, home, findings)
+                entry["hooks"] = _antigravity_hooks(home, findings) if name == "antigravity" else _hooks(name, home, findings)
             except (OSError, ValueError) as error:
                 entry["hooks"] = {"error": str(error)}
-                findings.append(f"{name}: cannot read {harness.HOOK_FILES[name]}: {error}")
+                findings.append(f"{name}: cannot read {hook_file}: {error}")
     return report
 
 

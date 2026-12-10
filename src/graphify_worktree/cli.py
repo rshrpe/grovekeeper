@@ -83,6 +83,8 @@ def parser():
     hooks.add_parser(commands)
     recall_parser = commands.add_parser("recall", help="session-start hook: print accepted memory titles in obsidian mode; otherwise silent; always exits 0")
     recall_parser.add_argument("path", nargs="?", default=".")
+    recall_parser.add_argument("--format", choices=("text", "antigravity"), default="text",
+                               help="antigravity: take the directory from the hook payload on stdin and print injectSteps JSON")
     doctor_parser = commands.add_parser("doctor", help="read-only report of versions, locations, harness registrations, hooks and this repository's settings; changes nothing, exits 0")
     doctor_parser.add_argument("path", nargs="?", default=".")
     commands.add_parser("nudge", help="pre-tool hook: read the harness payload on stdin and maybe suggest graph tools (graph consent only); always exits 0")
@@ -102,15 +104,18 @@ def run_nudge(stdin):
     return 0
 
 
-def run_recall(path):
+def run_recall(path, form="text"):
     """A harness session start must never fail or show an error because of recall."""
     try:
+        if form == "antigravity":
+            path = recall.antigravity_cwd(sys.stdin.fileno()) or path
         text = recall.session_context(path)
     except Exception:
         errors.debug("recall stayed silent")
-        return 0
-    if text:
-        print(text)
+        text = ""
+    output = recall.antigravity_output(text) if form == "antigravity" else text
+    if output:
+        print(output)
     return 0
 
 
@@ -160,7 +165,7 @@ def main(argv=None):
         emit(doctor.report(arguments.path))
         return 0
     if arguments.command == "recall":
-        return run_recall(arguments.path)
+        return run_recall(arguments.path, arguments.format)
     if arguments.command == "nudge":
         return run_nudge(sys.stdin)
     if arguments.command == "policy":

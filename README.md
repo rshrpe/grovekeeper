@@ -1,6 +1,6 @@
 # grovekeeper
 
-Consent-gated, per-worktree [Graphify](https://pypi.org/project/graphifyy/) code graphs and shared Obsidian project memory for coding agents. One managed CLI (`graphify-worktree`) and MCP server (`graphify-worktree-mcp`) are shared by Claude Code, Codex and OMP (oh-my-pi), together with a skill (`skills/worktree-knowledge/SKILL.md`) that tells each agent when it may use them.
+Consent-gated, per-worktree [Graphify](https://pypi.org/project/graphifyy/) code graphs and shared Obsidian project memory for coding agents. One managed CLI (`graphify-worktree`) and MCP server (`graphify-worktree-mcp`) are shared by Claude Code, Codex, OMP (oh-my-pi) and Antigravity CLI (`agy`), together with a skill (`skills/worktree-knowledge/SKILL.md`) that tells each agent when it may use them.
 
 grovekeeper is the project and package name. The interfaces your agents use keep their descriptive names: the `worktree-knowledge` skill, the `graphify-worktree` commands, the `graphify` MCP server and the `WORKTREE_KNOWLEDGE_*` variables.
 
@@ -9,8 +9,8 @@ It wraps upstream Graphify rather than replacing it. What it adds:
 - **Opt-in per repository.** Nothing is scanned, built, exported or recalled until the user picks a mode for the repository.
 - **One graph per worktree, never stale.** Every query checks a full content fingerprint (plus HEAD, branch, scope and Graphify version). It rebuilds under a per-worktree lock when needed and withholds the answer if sources or consent change while it runs. A rebuild is staged in a scratch directory and only a completed, re-verified extraction replaces the owned artifacts, so a failed build keeps the last good graph.
 - **Structural extraction only.** `GRAPHIFY_BACKEND=none` is forced, so ambient API keys can never turn on LLM extraction or labelling.
-- **Optional session-start recall.** Claude Code and Codex can inject a short list of accepted memory titles when a session starts, only in `obsidian` mode and silently otherwise (`WORKTREE_KNOWLEDGE_SESSION_RECALL=1 ./install.sh`).
-- **Optional pre-tool nudge.** Before searches and source reads, Claude Code and Codex can get a short, capped suggestion to try the managed graph tools. It appears only where graph use is allowed, is never a block, and is silent otherwise (`WORKTREE_KNOWLEDGE_NUDGE=1 ./install.sh`).
+- **Optional session-start recall.** Claude Code, Codex and Antigravity can inject a short list of accepted memory titles when a session starts, only in `obsidian` mode and silently otherwise (`WORKTREE_KNOWLEDGE_SESSION_RECALL=1 ./install.sh`).
+- **Optional pre-tool nudge.** Before searches and source reads, Claude Code and Codex (not OMP or Antigravity) can get a short, capped suggestion to try the managed graph tools. It appears only where graph use is allowed, is never a block, and is silent otherwise (`WORKTREE_KNOWLEDGE_NUDGE=1 ./install.sh`).
 - **Generated vs authored knowledge stay apart.** Each worktree exports to its own generated vault. Durable decisions, facts and lessons live as Markdown notes in an authored vault, and are saved only with explicit user approval, with provenance-preserving accept/supersede and no delete.
 - **Protected exports, recoverable retirement.** Each export records exactly which generated files it owns, so re-exports never overwrite authored notes, settings or edited generated files. After a linked worktree is provably removed, `graphify-worktree retire` can move only its unchanged generated files into a restorable quarantine. It is report-only unless separately authorized, and it runs only when a command or coordinator invokes it.
 
@@ -21,7 +21,7 @@ It wraps upstream Graphify rather than replacing it. What it adds:
 - Git ≥ 2.31 (`rev-parse --path-format=absolute`); retirement requires Git ≥ 2.36 for NUL-delimited worktree enumeration.
 - [uv](https://docs.astral.sh/uv/)
 - For Obsidian features: [Obsidian](https://obsidian.md) with its native CLI enabled (the CLI is expected at `~/.local/bin/obsidian` unless `obsidian_cli` in the [configuration file](#configuration) or `WORKTREE_KNOWLEDGE_OBSIDIAN_CLI` says otherwise)
-- At least one of Claude Code, Codex or OMP
+- At least one of Claude Code, Codex, OMP or Antigravity CLI
 
 ## Install
 
@@ -42,7 +42,7 @@ See [INSTALL.md](INSTALL.md) for exactly what the installer changes, backups, ve
 | `graph` | yes | no |
 | `obsidian` | yes | yes |
 
-- The mode is saved as `harness.knowledgeMode` in the repository's common Git config (`graphify-worktree configure MODE PATH`). All worktrees and all three harnesses share it, and independent clones choose separately. Global config, includes, worktree-specific config, old graphs and existing vaults never imply consent.
+- The mode is saved as `harness.knowledgeMode` in the repository's common Git config (`graphify-worktree configure MODE PATH`). All worktrees and all four harnesses share it, and independent clones choose separately. Global config, includes, worktree-specific config, old graphs and existing vaults never imply consent.
 - **Session opt-out** (`HARNESS_KNOWLEDGE_MODE=off`, or the MCP tool `knowledge_session` with `mode: off`) disables everything for that process without changing the saved mode.
 - **One-off permission** (`--once` on the CLI, `allow_once: true` on MCP calls) allows exactly one operation even when the saved mode is `off` or unconfigured. It never overrides session opt-out and never repairs an invalid preference.
 - Memory writes additionally require `confirmed: true` plus a description of the user's actual approval. There is no delete: superseded notes keep their content and audit history.
@@ -213,7 +213,7 @@ scripts:
 
 Use it only once the installed `graphify-worktree` has the `retire` commands, and confirm that Orca-created terminals resolve that executable and trust the hook. The archive hook runs before Orca stops workers and can be skipped, so it records candidates and early blockers only. Do not share `graphify-out` or `.venv` through Orca's shared-directory settings: each checkout keeps its own graph and environment.
 
-The development workflow (`~/.agents/development-workflow.md`) is harness-neutral: whichever of Claude Code, Codex or OMP coordinates a run performs the same reconciliation at the same boundaries (startup or resume, after a completed worktree removal, and at task completion). It runs the read-only preview for enrolled repositories when the command is installed:
+The development workflow (`~/.agents/development-workflow.md`) is harness-neutral: whichever of Claude Code, Codex, OMP or Antigravity coordinates a run performs the same reconciliation at the same boundaries (startup or resume, after a completed worktree removal, and at task completion). It runs the read-only preview for enrolled repositories when the command is installed:
 
 ```sh
 graphify-worktree retire reconcile --all --dry-run
@@ -268,8 +268,8 @@ src/graphify_worktree/
   memory/store.py     note format and safe file I/O
   memory/service.py   search/get/save/accept/supersede
   hooks.py            opt-in Git hook chaining and generation invalidation
-  harness.py          installer logic for Claude Code, Codex and OMP
-harness/worktree-knowledge.md   single source for the three harness rule snippets
+  harness.py          installer logic for Claude Code, Codex, OMP and Antigravity
+harness/worktree-knowledge.md   single source for every harness rule snippet
 orca.yaml                       Orca setup and pre-removal (archive) scripts for this repository's worktrees
 skills/worktree-knowledge/      the agent skill
 tests/                          pytest unit and integration tests; tests/smoke: integration smokes

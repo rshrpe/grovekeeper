@@ -1,4 +1,4 @@
-"""Install or remove the harness registrations for Claude Code, Codex and OMP.
+"""Install or remove the harness registrations for Claude Code, Codex, OMP and Antigravity.
 
 Run by install.sh/uninstall.sh after `uv tool install`. Every edit is
 idempotent, limited to entries this tool owns, and preceded by a copy of the
@@ -33,6 +33,8 @@ TOML_HEADER = f"[mcp_servers.{SERVER}]"
 IGNORE_LINE = "graphify-out/"
 CODEX_TIMEOUT_SEC = 600
 OMP_TIMEOUT_MS = 600_000
+ANTIGRAVITY_TIMEOUT_SEC = 600   # timeoutSeconds: per tool call and for connecting (defaults 180 and 300)
+ANTIGRAVITY_MCP = ".gemini/config/mcp_config.json"
 
 
 @dataclass(frozen=True)
@@ -40,12 +42,15 @@ class Harness:
     rules: str      # relative to HOME
     level: int      # Markdown heading level of the rules section
     marker: str     # directory whose presence means the harness is installed
+    follows_links: bool = False   # a symlinked rules file is edited at its target, or left to the harness sharing it
 
 
 HARNESSES = {
     "claude": Harness(".claude/CLAUDE.md", 1, ".claude"),
     "codex": Harness(".codex/AGENTS.md", 1, ".codex"),
     "omp": Harness(".omp/agent/RULES.md", 2, ".omp/agent"),
+    # Antigravity also reads ~/.gemini/GEMINI.md and ~/.gemini/config/{AGENTS,GEMINI}.md, all combined.
+    "antigravity": Harness(".gemini/AGENTS.md", 1, ".gemini", follows_links=True),
 }
 
 
@@ -164,6 +169,16 @@ def remove_json_server(data):
     return result
 
 
+# Antigravity JSON ------------------------------------------------------------
+
+def upsert_antigravity_server(data, command):
+    """Antigravity infers stdio from `command`; other keys (disabled, env, tools, ...) are kept."""
+    result = copy.deepcopy(data)
+    servers = result.setdefault("mcpServers", {})
+    servers[SERVER] = {**servers.get(SERVER, {}), "command": command, "timeoutSeconds": ANTIGRAVITY_TIMEOUT_SEC}
+    return result
+
+
 # Opt-in hooks (Claude settings.json, Codex hooks.json) ---------------------------
 
 @dataclass(frozen=True)
@@ -173,13 +188,14 @@ class HookSpec:
     subcommand: str     # graphify-worktree SUBCOMMAND
     label: str          # how install reports it
     option: str         # install keyword and --flag (underscores as dashes) that register or remove it
+    antigravity: bool = False   # also an Antigravity handler for event; the subcommand takes --format antigravity
 
 
 # Claude Code and Codex share this hook schema and both treat a failing or slow
 # hook as non-blocking. Both commands always exit 0 and never deny a tool call.
 # SessionStart sources: Claude Code startup|resume|clear|compact|fork, Codex the same without fork.
 RECALL_HOOK = HookSpec("SessionStart", "startup|resume|clear|compact|fork", "recall", "session-start recall",
-                       "session_recall")
+                       "session_recall", antigravity=True)
 NUDGE_HOOK = HookSpec("PreToolUse", "^(Grep|Glob|Read|Bash|mcp__graphify__.*)$", "nudge", "pre-tool nudge", "nudge")
 # Every opt-in hook: install, uninstall and the command line all iterate this.
 HOOKS = (RECALL_HOOK, NUDGE_HOOK)
@@ -187,10 +203,20 @@ HOOK_TIMEOUT_SEC = 5
 HOOK_FILES = {"claude": ".claude/settings.json", "codex": ".codex/hooks.json"}
 CODEX_TRUST = "Codex skips new hooks until you trust them: run /hooks in Codex once"
 OMP_NO_HOOKS = "OMP runs no shell-command hooks (only TypeScript extensions)"
+# Antigravity's hooks.json maps a hook name to events; SessionStart takes handlers without a matcher
+# and reads context only from {"injectSteps": [...]} on stdout. Its PreToolUse output is a required
+# permission decision with no advisory context field, and its tool names differ (read_file, run_command).
+ANTIGRAVITY_HOOKS = ".gemini/config/hooks.json"
+ANTIGRAVITY_HOOK_NAME = "grovekeeper"
+ANTIGRAVITY_NO_HOOK = "Antigravity's PreToolUse hooks must return a permission decision and cannot add advisory context"
 
 
 def hook_command(spec, bin_dir):
     return f"{shlex.quote(str(Path(bin_dir) / CLI_COMMAND))} {spec.subcommand}"
+
+
+def antigravity_hook_command(spec, bin_dir):
+    return hook_command(spec, bin_dir) + " --format antigravity"
 
 
 def upsert_hook(spec, data, command):
@@ -226,9 +252,55 @@ def remove_hook(spec, data, command):
     return result
 
 
+def upsert_antigravity_hook(spec, data, command):
+    """Our handler under the grovekeeper hook name, repaired in place if present, else appended."""
+    result = copy.deepcopy(data)
+    handlers = result.setdefault(ANTIGRAVITY_HOOK_NAME, {}).setdefault(spec.event, [])
+    handler = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_SEC}
+    for index, existing in enumerate(handlers):
+        if existing.get("command") == command:
+            handlers[index] = handler
+            return result
+    handlers.append(handler)
+    return result
+
+
+def remove_antigravity_hook(spec, data, command):
+    """Drop only handlers running exactly command, then the event and hook name if left empty."""
+    result = copy.deepcopy(data)
+    group = result.get(ANTIGRAVITY_HOOK_NAME)
+    if not isinstance(group, dict):
+        return result
+    kept = [handler for handler in group.get(spec.event, []) if handler.get("command") != command]
+    if kept:
+        group[spec.event] = kept
+    else:
+        group.pop(spec.event, None)
+    if not group:
+        result.pop(ANTIGRAVITY_HOOK_NAME)
+    return result
+
+
+def _antigravity_hook(spec, home, bin_dir, wanted, backup_dir, report):
+    if not spec.antigravity:
+        if wanted:
+            report(f"antigravity: {spec.label} not supported: {ANTIGRAVITY_NO_HOOK}")
+        return
+    path = home / ANTIGRAVITY_HOOKS
+    if not wanted and not path.exists():
+        return
+    command = antigravity_hook_command(spec, bin_dir)
+    change = upsert_antigravity_hook if wanted else remove_antigravity_hook
+    changed = _edit_json(path, lambda data: change(spec, data, command), backup_dir)
+    report(f"antigravity: {spec.label} hook {('registered' if wanted else 'removed') if changed else 'unchanged'}")
+
+
 def _hook(spec, name, home, bin_dir, wanted, backup_dir, report):
     """wanted: True registers, False removes, None leaves the hook as it is."""
     if wanted is None:
+        return
+    if name == "antigravity":
+        _antigravity_hook(spec, home, bin_dir, wanted, backup_dir, report)
         return
     if name not in HOOK_FILES:
         if wanted:
@@ -378,6 +450,28 @@ def _edit_json(path, change, backup_dir):
     return new != old and _write_if_changed(path, json.dumps(new, indent=2, ensure_ascii=False) + "\n", backup_dir)
 
 
+def rules_target(name, home):
+    """(path to edit or None, why it is left alone) for a harness's rules file.
+
+    Only harnesses that follow links resolve a symlinked rules file: one pointing at
+    another present harness's rules file is left to that harness (no second section),
+    a dangling link or one leaving HOME is left alone, any other link is edited at its
+    target so the link itself stays.
+    """
+    path = home / HARNESSES[name].rules
+    if not (HARNESSES[name].follows_links and path.is_symlink()):
+        return path, None
+    target = path.resolve()
+    for other, spec in HARNESSES.items():
+        if other != name and (home / spec.marker).is_dir() and (home / spec.rules).resolve() == target:
+            return None, f"links to {target}, managed as {other}'s rules"
+    if not target.is_file():
+        return None, f"links to {target}, which is not a file"
+    if not target.is_relative_to(home):
+        return None, f"links to {target} outside HOME; add the section there by hand"
+    return target, None
+
+
 # Install / uninstall -------------------------------------------------------
 
 def install(repo, bin_dir, backup_dir, *, report=print, **wanted):
@@ -403,9 +497,12 @@ def install(repo, bin_dir, backup_dir, *, report=print, **wanted):
             report(f"{name}: not installed, skipped")
             continue
         block = render(template, level=spec.level, skill_ref=skill_reference(name, skill_dir))
-        rules = home / spec.rules
-        changed = _edit(rules, lambda text: upsert_section(text, block, spec.level), backup_dir)
-        report(f"{name}: rules {rules} {'updated' if changed else 'unchanged'}")
+        rules, why = rules_target(name, home)
+        if rules is None:
+            report(f"{name}: rules {home / spec.rules} {why}; left alone")
+        else:
+            changed = _edit(rules, lambda text: upsert_section(text, block, spec.level), backup_dir)
+            report(f"{name}: rules {rules} {'updated' if changed else 'unchanged'}")
         if name == "claude":
             claude_skill = home / ".claude/skills" / skill_dir.name
             report(f"claude: skill link {link(claude_skill, skill_dir, backup_dir=backup_dir / 'claude-skills')}")
@@ -423,6 +520,9 @@ def install(repo, bin_dir, backup_dir, *, report=print, **wanted):
             config = home / ".omp/agent/config.yml"
             if not omp_discovers(skill_dir, config.read_text(encoding="utf-8") if config.exists() else ""):
                 report(f"omp: add {skill_dir.parent} to skills.customDirectories in {config} so OMP discovers the skill")
+        elif name == "antigravity":
+            changed = _edit_json(home / ANTIGRAVITY_MCP, lambda data: upsert_antigravity_server(data, command), backup_dir)
+            report(f"antigravity: MCP {'updated' if changed else 'unchanged'}")
         for spec in HOOKS:
             _hook(spec, name, home, bin_dir, wanted.get(spec.option), backup_dir, report)
 
@@ -441,7 +541,8 @@ def uninstall(repo, bin_dir, backup_dir, *, report=print):
     for name, spec in HARNESSES.items():
         if not (home / spec.marker).is_dir():
             continue
-        changed = _edit(home / spec.rules, remove_section, backup_dir) if (home / spec.rules).exists() else False
+        rules, _ = rules_target(name, home)
+        changed = _edit(rules, remove_section, backup_dir) if rules is not None and rules.exists() else False
         report(f"{name}: rules {'section removed' if changed else 'unchanged'}")
         if name == "claude":
             unlink_if_points_to(home / ".claude/skills" / skill_dir.name, skill_dir)
@@ -450,6 +551,8 @@ def uninstall(repo, bin_dir, backup_dir, *, report=print):
             _edit(home / ".codex/config.toml", remove_toml_server, backup_dir)
         elif name == "omp" and (home / ".omp/agent/mcp.json").exists():
             _edit_json(home / ".omp/agent/mcp.json", remove_json_server, backup_dir)
+        elif name == "antigravity" and (home / ANTIGRAVITY_MCP).exists():
+            _edit_json(home / ANTIGRAVITY_MCP, remove_json_server, backup_dir)
         for spec in HOOKS:
             _hook(spec, name, home, bin_dir, False, backup_dir, report)
     if unlink_if_points_to(skill_dir, source):

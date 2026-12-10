@@ -21,7 +21,7 @@ from graphify_worktree.errors import MemoryRequestError
 
 TEXT = {"type": "string", "minLength": 1}
 KINDS = ("decision", "fact", "lesson")
-ACTORS = ("omp", "claude", "codex", "manual")
+ACTORS = ("omp", "claude", "codex", "antigravity", "manual")
 STATUSES = ("proposed", "accepted", "superseded")
 ACTOR = {"type": "string", "enum": list(ACTORS)}
 REVIEW_DATES = {

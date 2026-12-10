@@ -49,7 +49,7 @@ def test_defaults_are_applied(action, arguments, expected):
      "status must be one of: proposed, accepted"),
     ("save", {"kind": "fact", "title": "t", "content": "c", **WRITE, "confirmed": "true"},
      "confirmed must be true only after explicit user approval"),
-    ("accept", {"id": NOTE_ID, **WRITE, "recorded_by": "bot"}, "recorded_by must be one of: omp, claude, codex, manual"),
+    ("accept", {"id": NOTE_ID, **WRITE, "recorded_by": "bot"}, "recorded_by must be one of: omp, claude, codex, antigravity, manual"),
     ("supersede", {"id": NOTE_ID, **WRITE}, "missing fields: replacement_id"),
     ("purge", {}, "unknown memory action: purge"),
 ])
