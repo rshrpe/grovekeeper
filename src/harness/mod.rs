@@ -14,6 +14,15 @@ pub struct Harness {
     pub skill_dirs: Vec<PathBuf>,
     /// Directories holding the harness's own session files.
     pub session_roots: Vec<PathBuf>,
+    /// Where the harness keeps its MCP servers (Claude Code's is written only
+    /// through its own CLI).
+    pub mcp_config: PathBuf,
+    /// The JSON file holding its shell-command hooks, when it runs any.
+    pub hook_config: Option<PathBuf>,
+    pub has_session_start: bool,
+    pub has_session_end: bool,
+    /// A pre-tool hook that may add advisory context (the nudge).
+    pub has_pre_tool: bool,
 }
 
 pub const NAMES: [&str; 4] = ["claude", "codex", "omp", "antigravity"];
@@ -30,6 +39,11 @@ pub fn all() -> Result<Vec<Harness>> {
             rules_file: claude.join("CLAUDE.md"),
             skill_dirs: vec![claude.join("skills")],
             session_roots: vec![claude.join("projects")],
+            mcp_config: home.join(".claude.json"),
+            hook_config: Some(claude.join("settings.json")),
+            has_session_start: true,
+            has_session_end: true,
+            has_pre_tool: true,
             home_marker: claude,
         },
         Harness {
@@ -41,6 +55,11 @@ pub fn all() -> Result<Vec<Harness>> {
                 Vec::new()
             },
             session_roots: vec![codex.join("sessions")],
+            mcp_config: codex.join("config.toml"),
+            hook_config: Some(codex.join("hooks.json")),
+            has_session_start: true,
+            has_session_end: false,
+            has_pre_tool: true,
             home_marker: codex,
         },
         Harness {
@@ -49,6 +68,12 @@ pub fn all() -> Result<Vec<Harness>> {
             // OMP loads only the skill directories configured in its own settings.
             skill_dirs: Vec::new(),
             session_roots: vec![omp.join("sessions")],
+            mcp_config: omp.join("mcp.json"),
+            // OMP runs no shell-command hooks (only TypeScript extensions).
+            hook_config: None,
+            has_session_start: false,
+            has_session_end: false,
+            has_pre_tool: false,
             home_marker: omp,
         },
         Harness {
@@ -57,6 +82,13 @@ pub fn all() -> Result<Vec<Harness>> {
             rules_file: home.join(".gemini/AGENTS.md"),
             skill_dirs: Vec::new(),
             session_roots: Vec::new(),
+            mcp_config: home.join(".gemini/config/mcp_config.json"),
+            hook_config: Some(home.join(".gemini/config/hooks.json")),
+            has_session_start: true,
+            has_session_end: false,
+            // Its PreToolUse hooks must return a permission decision and cannot
+            // add advisory context.
+            has_pre_tool: false,
         },
     ])
 }
@@ -180,8 +212,8 @@ fn collect(mut opts: CollectOpts, entered: Instant) -> anyhow::Result<()> {
 }
 
 /// `session-start`: print the harness's response (recall, or its empty one),
-/// then record sessions that settled. Never fails.
-pub fn session_start(harness: &str, with_recall: bool) {
+/// then, unless `with_metrics` is false, record sessions that settled. Never fails.
+pub fn session_start(harness: &str, with_recall: bool, with_metrics: bool) {
     let entered = Instant::now();
     let payload = read_payload().unwrap_or(Value::Null);
     let cwd = payload_cwd(&payload)
@@ -203,7 +235,7 @@ pub fn session_start(harness: &str, with_recall: bool) {
     }
     use std::io::Write;
     let _ = std::io::stdout().flush();
-    if off || !config::load().is_ok_and(|config| config.metrics_enabled) {
+    if off || !with_metrics || !config::load().is_ok_and(|config| config.metrics_enabled) {
         return;
     }
     if let Ok(root) = git::root(&cwd)

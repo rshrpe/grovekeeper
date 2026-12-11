@@ -150,6 +150,12 @@ pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>>
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
+/// Create the symbolic link `link` pointing at `target`.
+pub fn symlink(target: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link)
+        .with_context(|| format!("cannot create link {}", link.display()))
+}
+
 /// Size, modification time (ns since the epoch) and inode: what a freshness check compares.
 pub fn stat_key(meta: &fs::Metadata) -> (u64, i128, u64) {
     (

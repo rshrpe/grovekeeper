@@ -5,6 +5,7 @@ pub mod git;
 pub mod graph;
 pub mod harness;
 pub mod hooks;
+pub mod install;
 pub mod mcp;
 pub mod memory;
 pub mod metrics;

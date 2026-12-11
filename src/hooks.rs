@@ -435,7 +435,8 @@ fn points_here(dir: &Path, common: &Path, manifest: &Manifest) -> Result<bool> {
         && effective(dir)?.as_deref() == Some(&*want))
 }
 
-fn current_bin() -> Result<PathBuf> {
+/// The running executable's canonical absolute path.
+pub fn current_bin() -> Result<PathBuf> {
     Ok(std::env::current_exe()?.canonicalize()?)
 }
 
@@ -703,7 +704,8 @@ pub fn status(root: &Path) -> Result<HookState> {
     Ok(result)
 }
 
-fn is_executable(path: &Path) -> bool {
+/// A regular file with an execute bit (links followed).
+pub fn is_executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 

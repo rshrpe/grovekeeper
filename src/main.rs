@@ -134,6 +134,9 @@ enum Command {
         /// Print accepted memory titles (memory mode only).
         #[arg(long)]
         recall: bool,
+        /// Record no metrics (installed with `install --no-metrics --recall`).
+        #[arg(long)]
+        no_metrics: bool,
     },
     /// Claude Code SessionEnd hook: record the transcript that just finished. Always exits 0.
     #[command(hide = true)]
@@ -141,6 +144,25 @@ enum Command {
     /// Harness PreToolUse hook: maybe suggest the graph tools. Always exits 0.
     #[command(hide = true)]
     Nudge,
+    /// Register grovekeeper with the agent harnesses in your home directory:
+    /// skill, rules block, MCP server and session hooks.
+    Install {
+        /// Only these harnesses (default: every one that is installed).
+        #[arg(long = "harness", value_name = "HARNESS", value_delimiter = ',', value_parser = clap::builder::PossibleValuesParser::new(grovekeeper::harness::NAMES))]
+        harnesses: Vec<String>,
+        /// Print each change and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// At session start, list accepted memory titles (memory-mode repositories).
+        #[arg(long)]
+        recall: bool,
+        /// Suggest the graph tools when an agent searches source by hand (Claude Code, Codex).
+        #[arg(long)]
+        nudge: bool,
+        /// Leave out the session hooks that record metrics.
+        #[arg(long)]
+        no_metrics: bool,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -376,8 +398,12 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
         }
         Command::Metrics { action } => metrics(action)?,
         Command::Mcp => grovekeeper::mcp::run()?,
-        Command::SessionStart { harness, recall } => {
-            hook(|| grovekeeper::harness::session_start(&harness, recall));
+        Command::SessionStart {
+            harness,
+            recall,
+            no_metrics,
+        } => {
+            hook(|| grovekeeper::harness::session_start(&harness, recall, !no_metrics));
         }
         Command::SessionEnd => hook(grovekeeper::harness::session_end),
         Command::Nudge => hook(|| {
@@ -388,6 +414,19 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
                 println!("{text}");
             }
         }),
+        Command::Install {
+            harnesses,
+            dry_run,
+            recall,
+            nudge,
+            no_metrics,
+        } => grovekeeper::install::run(&grovekeeper::install::Options {
+            harnesses,
+            dry_run,
+            recall,
+            nudge,
+            no_metrics,
+        })?,
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
