@@ -31,6 +31,15 @@ A rewrite in Rust: one `grovekeeper` binary replaces the Python package. It does
 - Upstream work memory (`learning save-result`, `learning reflect`), `list_prs` and `triage_prs`.
 - `WORKTREE_KNOWLEDGE_DEBUG`, `WORKTREE_KNOWLEDGE_SKILL_DIR` and the deprecated `WORKTREE_KNOWLEDGE_GENERAL_MEMORY` and `WORKTREE_KNOWLEDGE_INCREMENTAL` variables.
 
+### Performance
+Median of five runs of the release binary on an 8-core, 16-thread desktop CPU (Linux, btrfs on NVMe, warm page cache), on three small repositories of 61–117 source files (one Java, one Python, one TypeScript/TSX). Each value is measured against its target, with 0.1 in brackets where known:
+- Freshness check (`status`, nothing changed): 11–14 ms, target ≤ 30 ms [470 ms].
+- Cold build (fact cache and graph removed): 28–58 ms, target ≤ 1 s [5.7 s].
+- New worktree from the warm fact cache, first `graph_stats`: 33–55 ms, target ≤ 1 s.
+- `query_graph` on a fresh graph: 18–25 ms, target ≤ 50 ms.
+- Process start (`--version`): 2.7 ms, target ≤ 10 ms [67 ms].
+- Large repository, not a target (shallow `microsoft/vscode`, 17,314 source files, 279k nodes): cold build 8.9 s, `ensure` after a one-file edit 5.4 s, `status` 0.53 s, `query_graph` 1.16 s.
+
 ## [0.1.0-python]
 
 The Python package, tagged `v0.1.0-python`. Entries below are as they were written during its development.
