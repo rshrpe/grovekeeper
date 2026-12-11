@@ -130,7 +130,7 @@ Two kinds of event can be recorded, only when the user or the coordinating workf
 
 Any other field is rejected, so no free text is stored. From a shell: `grovekeeper metrics record --kind task_category --path /repo --json '{"category": "bugfix"}'`.
 
-`grovekeeper metrics evidence --path /repo --branch NAME` prints one Markdown table row per recorded session of the branch, with the columns Session, Task category, Harness / model / effort, Outcome, Rework rounds, Review findings, Checks, User verdict and Notes. The last two are left empty for a person to fill in; a run report can paste the table. `metrics_summary` (MCP) and `grovekeeper metrics summary` give totals and medians per harness; `grovekeeper metrics collect` reads everything new now.
+`grovekeeper metrics evidence --path /repo --branch NAME` prints one Markdown table row per recorded session of the branch, with the columns Session, Task category, Harness / model / effort, Outcome, Rework rounds, Review findings, Checks, User verdict and Notes. The last two are left empty for a person to fill in; a run report can paste the table. `metrics_summary` (MCP) and `grovekeeper metrics summary` give totals and medians per harness over all recorded sessions and list the newest ones (50 by default, `limit` up to 200; `list_truncated` says when more exist); `grovekeeper metrics collect` reads everything new now.
 
 ## Errors
 

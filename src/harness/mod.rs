@@ -132,31 +132,15 @@ pub fn read_payload() -> Option<Value> {
             }
         }
         let left = deadline.checked_duration_since(Instant::now())?;
-        let mut poll = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
+        let read = match state::read_stdin_within(&mut chunk, left.min(Duration::from_secs(1))) {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            Err(_) => return None,
         };
-        // SAFETY: one valid pollfd for the duration of the call.
-        let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis().min(1000) as i32) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
+        if read == 0 || data.len() + read > PAYLOAD_LIMIT {
             return None;
         }
-        if ready == 0 {
-            continue;
-        }
-        // SAFETY: `chunk` is a valid writable buffer of the given length.
-        let read = unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
-        if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        if read <= 0 || data.len() + read as usize > PAYLOAD_LIMIT {
-            return None;
-        }
-        data.extend_from_slice(&chunk[..read as usize]);
+        data.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -236,6 +220,12 @@ pub fn session_start(harness: &str, with_recall: bool, with_metrics: bool) {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     if off || !with_metrics || !config::load().is_ok_and(|config| config.metrics_enabled) {
+        return;
+    }
+    // Before any `enable`, nothing could be recorded and nothing was: no
+    // session file is read. (`enable` imports these sessions later.)
+    if registry::load().is_ok_and(|registry| registry.repos.is_empty()) && !metrics::store::exists()
+    {
         return;
     }
     if let Ok(root) = git::root(&cwd)

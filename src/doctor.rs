@@ -394,8 +394,16 @@ fn repository(path: &Path, findings: &mut Vec<String>) -> (Value, Option<PathBuf
     report["graph"] = if !graph_allowed {
         json!({ "state": "not_checked", "reason": "graph work is not enabled here" })
     } else {
+        let ignore_note = graph::files::ignore_rules(&root).1;
+        if let Some(note) = &ignore_note {
+            findings.push(format!("graph: {note}"));
+        }
         match graph::status_readonly(&root) {
-            Ok(status) => json!({ "state": status.state, "reason": status.reason }),
+            Ok(status) => json!({
+                "state": status.state,
+                "reason": status.reason,
+                "ignore_file": ignore_note,
+            }),
             Err(error) => {
                 findings.push(format!("graph: {error:#}"));
                 json!({ "state": "error", "reason": format!("{error:#}") })
@@ -461,8 +469,7 @@ fn repository_shape(path: &Path) -> Value {
 }
 
 fn quote(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    format!("'{}'", text.replace('\'', r"'\''"))
+    state::shell_quote(&path.to_string_lossy())
 }
 
 /// The enabled repositories; hooks of each are checked, except `skip` (reported

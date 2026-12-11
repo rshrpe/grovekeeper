@@ -18,10 +18,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// Graph work ends this long after process start. The ceiling is 2 s; the 0.3 s
+/// Graph work ends this long after process start. The ceiling is 2 s; the 0.5 s
 /// margin covers parses already in flight when the deadline passes (up to about
-/// 0.2 s each) and the save.
-const HOOK_BUDGET: Duration = Duration::from_millis(1700);
+/// 0.2 s each), the save (not synced in a hook, see `store::save_with`) and
+/// slower machines than the one it was measured on.
+const HOOK_BUDGET: Duration = Duration::from_millis(1500);
 const EVENTS: [&str; 3] = ["post-checkout", "post-merge", "post-rewrite"];
 const HOOKS: [&str; 28] = [
     "applypatch-msg",
@@ -90,16 +91,18 @@ fn manifest_path(state: &Path) -> PathBuf {
     state.join("hooks.json")
 }
 
-fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
 fn shim_script(state: &Path, hook: &str, manifest: &Manifest) -> String {
     let original = Path::new(&manifest.original_directory).join(hook);
-    SHIM.replace("@BIN@", &quote(&manifest.bin.to_string_lossy()))
-        .replace("@STATE@", &quote(&state.to_string_lossy()))
-        .replace("@HOOK@", &quote(hook))
-        .replace("@ORIGINAL@", &quote(&original.to_string_lossy()))
+    SHIM.replace(
+        "@BIN@",
+        &state::shell_quote(&manifest.bin.to_string_lossy()),
+    )
+    .replace("@STATE@", &state::shell_quote(&state.to_string_lossy()))
+    .replace("@HOOK@", &state::shell_quote(hook))
+    .replace(
+        "@ORIGINAL@",
+        &state::shell_quote(&original.to_string_lossy()),
+    )
 }
 
 fn plain(path: &Path, directory: bool) -> Result<()> {
@@ -622,11 +625,49 @@ pub fn uninstall(dir: &Path) -> Result<bool> {
     }
     uninstall_checked(dir, &common, &state).with_context(|| {
         format!(
-            "cannot remove the Git hooks automatically; to remove them by hand, restore or unset core.hooksPath (`git config --unset core.hooksPath`) and delete {}",
-            state.join("hooks").display()
+            "cannot remove the Git hooks automatically; to remove them by hand, {}",
+            removal_hint(&state)
         )
     })?;
     Ok(true)
+}
+
+/// How to remove the shims by hand: put back the `core.hooksPath` saved in
+/// the manifest (or unset it when there was none; when the manifest cannot be
+/// read, the user's own earlier value), then delete every file the shims
+/// consist of, so nothing is left that looks installed.
+fn removal_hint(state: &Path) -> String {
+    let common = state.parent().unwrap_or(state);
+    let config = state::shell_quote(&common.join("config").to_string_lossy());
+    let saved = fs::read(manifest_path(state))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok());
+    let restore = match saved {
+        Some(manifest) => {
+            let previous = moved_from(state, &manifest);
+            match manifest.original_local.first() {
+                Some(value) => format!(
+                    "set core.hooksPath back to its earlier value (`git config --file {config} core.hooksPath {}`)",
+                    state::shell_quote(&rehome(
+                        value,
+                        previous.as_deref().unwrap_or(common),
+                        common
+                    ))
+                ),
+                None => format!(
+                    "unset core.hooksPath, which was not set before (`git config --file {config} --unset core.hooksPath`)"
+                ),
+            }
+        }
+        None => format!(
+            "set core.hooksPath in {config} back to the value it had before `--hooks`, or unset it if it had none"
+        ),
+    };
+    format!(
+        "{restore}, then delete the shims and their manifest (`rm -r {} {}`)",
+        state::shell_quote(&state.join("hooks").to_string_lossy()),
+        state::shell_quote(&manifest_path(state).to_string_lossy())
+    )
 }
 
 fn uninstall_checked(dir: &Path, common: &Path, state: &Path) -> Result<()> {
@@ -811,7 +852,8 @@ pub fn dispatch(state: &Path, hook: &str, args: &[OsString], started: Instant) -
         Ok(original) => original,
         Err(error) => {
             eprintln!(
-                "grovekeeper hooks: {error:#}. To recover, run `grovekeeper enable off <path>` or `git config --unset core.hooksPath`."
+                "grovekeeper hooks: {error:#}. To recover, run `grovekeeper enable off <path>`; or by hand, {}.",
+                removal_hint(state)
             );
             return 1;
         }

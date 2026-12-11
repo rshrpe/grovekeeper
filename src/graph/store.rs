@@ -79,6 +79,59 @@ pub fn check_untracked(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `name` in `.grovekeeper/` is a file grovekeeper writes: the graph,
+/// the lock, the `.gitignore` and their temporary files.
+fn own_name(name: &str) -> bool {
+    matches!(name, GRAPH | "lock" | ".gitignore")
+        || name.starts_with(&format!(".{GRAPH}.tmp-"))
+        || name.starts_with("..gitignore.tmp-")
+}
+
+/// Delete the files grovekeeper wrote in `<root>/.grovekeeper/`, then the
+/// directory when nothing else is left in it. A `.grovekeeper` that Git
+/// tracks, or that is not a real directory, is left alone. Returns a note
+/// when something was left in place.
+pub fn remove_own(root: &Path) -> Result<Option<String>> {
+    let dir = dir(root);
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", dir.display()));
+        }
+    };
+    if !meta.file_type().is_dir() {
+        return Ok(Some(format!(
+            "{} was left in place: it is not a directory grovekeeper made",
+            dir.display()
+        )));
+    }
+    // Still a worktree: Git must not track anything in it.
+    if crate::git::root(root).is_ok()
+        && let Err(error) = check_untracked(root)
+    {
+        return Ok(Some(format!(
+            "{} was left in place: {error:#}",
+            dir.display()
+        )));
+    }
+    for entry in fs::read_dir(&dir).with_context(|| format!("cannot read {}", dir.display()))? {
+        let entry = entry?;
+        let ours = entry.file_name().to_str().is_some_and(own_name);
+        if ours && entry.file_type()?.is_file() {
+            fs::remove_file(entry.path())
+                .with_context(|| format!("cannot remove {}", entry.path().display()))?;
+        }
+    }
+    if fs::remove_dir(&dir).is_err() {
+        return Ok(Some(format!(
+            "{} was left in place: it holds files grovekeeper did not write",
+            dir.display()
+        )));
+    }
+    Ok(None)
+}
+
 /// `<root>/.grovekeeper/` as a real directory (`0700`) with a `.gitignore` of
 /// `*`, so nothing in it is tracked. Nothing in it is reached through a link.
 fn ensure_dir(root: &Path) -> Result<PathBuf> {
@@ -109,9 +162,18 @@ pub fn load(root: &Path) -> Option<Stored> {
 
 /// Publish atomically and durably. Callers hold the lock.
 pub fn save(root: &Path, stored: &Stored) -> Result<()> {
+    save_with(root, stored, true)
+}
+
+/// `save`; without `durable` the file and its directory are not synced. A Git
+/// hook saves that way: the rename alone keeps the last good graph through a
+/// crash of the process, while a sync (on macOS a full flush of the drive
+/// cache) has no fixed bound within the hook's 2 s. A graph lost to power
+/// loss before the system wrote it is undecodable or missing, so it is rebuilt.
+pub fn save_with(root: &Path, stored: &Stored, durable: bool) -> Result<()> {
     let dir = ensure_dir(root)?;
     let bytes = postcard::to_stdvec(stored).context("cannot encode the graph")?;
-    state::write_atomic_nofollow(&dir.join(GRAPH), &bytes, true)
+    state::write_atomic_nofollow(&dir.join(GRAPH), &bytes, durable)
 }
 
 /// The per-worktree writer lock, held until dropped.

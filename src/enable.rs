@@ -1,5 +1,6 @@
 //! Enabling and disabling a repository.
 
+use crate::graph::store;
 use crate::metrics::{self, CollectOpts, store::Store};
 use crate::policy::{GENERAL_MEMORY_KEY, MODE_KEY, Mode};
 use crate::{config, git, hooks, registry};
@@ -15,22 +16,22 @@ pub struct EnableReport {
     pub message: String,
 }
 
-/// Delete grovekeeper's own directories of a repository: `<common>/grovekeeper/`
-/// and each worktree's `.grovekeeper/`. Nothing else is touched.
-fn remove_files(common: &Path, worktrees: &BTreeSet<PathBuf>) -> Result<()> {
-    let own = std::iter::once(common.join("grovekeeper")).chain(
-        worktrees
-            .iter()
-            .map(|worktree| worktree.join(".grovekeeper")),
-    );
-    for path in own {
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path)?,
-            Ok(_) => fs::remove_file(&path)?,
-            Err(_) => {}
-        }
+/// Delete grovekeeper's own files of a repository: `<common>/grovekeeper/` and
+/// in each worktree's `.grovekeeper/` the files it wrote (see
+/// `store::remove_own`). Nothing else is touched. Returns notes on what was
+/// left in place.
+fn remove_files(common: &Path, worktrees: &BTreeSet<PathBuf>) -> Result<Vec<String>> {
+    let own = common.join("grovekeeper");
+    match fs::symlink_metadata(&own) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&own)?,
+        Ok(_) => fs::remove_file(&own)?,
+        Err(_) => {}
     }
-    Ok(())
+    let mut notes = Vec::new();
+    for worktree in worktrees {
+        notes.extend(store::remove_own(worktree)?);
+    }
+    Ok(notes)
 }
 
 /// Worktrees named by Git (when the clone still exists) and by the registry.
@@ -61,14 +62,16 @@ fn belongs_elsewhere(path: &Path, common: &Path) -> bool {
     path.is_dir() && git::common_dir(path).is_ok_and(|found| found != common)
 }
 
-/// Remove everything grovekeeper placed for a repository and its registry entry.
-fn retire(root: Option<&Path>, common: &Path) -> Result<()> {
+/// Remove everything grovekeeper placed for a repository and its registry
+/// entry. Returns notes on what was left in place.
+fn retire(root: Option<&Path>, common: &Path) -> Result<Vec<String>> {
     let worktrees = known_worktrees(root, common)?;
     if common.is_dir() && hooks::is_installed(common) {
         hooks::uninstall(root.unwrap_or(common))?;
     }
-    remove_files(common, &worktrees)?;
-    registry::update(|registry| registry.remove(common))
+    let notes = remove_files(common, &worktrees)?;
+    registry::update(|registry| registry.remove(common))?;
+    Ok(notes)
 }
 
 pub fn set(path: &Path, mode: Mode, hooks: bool, backfill: bool) -> Result<EnableReport> {
@@ -80,7 +83,7 @@ pub fn set(path: &Path, mode: Mode, hooks: bool, backfill: bool) -> Result<Enabl
     let mut lines = Vec::new();
     match mode {
         Mode::Off => {
-            retire(Some(&root), &common)?;
+            let notes = retire(Some(&root), &common)?;
             git::config_write(&common, MODE_KEY, Some(mode.name()))?;
             lines.push(format!("grovekeeper is off for {}.", root.display()));
             lines.push("Its graphs and hooks were removed. Recorded metrics are kept and no more are recorded;".into());
@@ -88,6 +91,7 @@ pub fn set(path: &Path, mode: Mode, hooks: bool, backfill: bool) -> Result<Enabl
                 "`grovekeeper metrics forget --repo {}` deletes them.",
                 root.display()
             ));
+            lines.extend(notes);
         }
         Mode::Graph | Mode::Memory => {
             let worktrees = git::worktrees(&root)?;
@@ -176,13 +180,15 @@ pub fn general_memory(path: &Path, on: bool) -> Result<()> {
 }
 
 /// Turn grovekeeper off for every registered repository and unset its
-/// `grovekeeper.*` keys (used by `uninstall --purge`).
-pub fn disable_all() -> Result<()> {
+/// `grovekeeper.*` keys (used by `uninstall --purge`). Returns notes on what
+/// was left in place.
+pub fn disable_all() -> Result<Vec<String>> {
     let mut failures = Vec::new();
+    let mut notes = Vec::new();
     for repo in registry::load()?.repos {
         let common = repo.common_dir.clone();
         let result = (|| -> Result<()> {
-            retire(repo.live_worktree(), &common)?;
+            notes.extend(retire(repo.live_worktree(), &common)?);
             if common.join("config").is_file() {
                 for (key, _) in git::config_entries(&common, r"^grovekeeper\.")? {
                     git::config_write(&common, &key, None)?;
@@ -197,5 +203,5 @@ pub fn disable_all() -> Result<()> {
     if !failures.is_empty() {
         anyhow::bail!("could not disable: {}", failures.join("; "));
     }
-    Ok(())
+    Ok(notes)
 }

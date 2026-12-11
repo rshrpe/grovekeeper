@@ -2,7 +2,7 @@
 
 grovekeeper runs on your machine only. It has no telemetry, makes no LLM calls, and never asks for or uses credentials. It does keep copies of the harness configuration files that `install` changes, so `uninstall` can undo it (`<state>/install/pristine/` and `<state>/backups/`, below). Those copies hold whatever the files hold, including API keys or tokens that other tools keep there, until `uninstall --purge` deletes them. The one network use is described under [Network](#network).
 
-Nothing happens in a repository until you enable it (`grovekeeper enable graph` or `grovekeeper enable memory`). The one exception is a single operation you or an agent request explicitly with `--once` (MCP `allow_once`): a graph operation then builds the graph in `.grovekeeper/` and the fact cache in the common Git directory, as it would in an enabled repository, but records no metrics. Installing grovekeeper registers it with your coding-agent harnesses and enables no repository.
+Nothing happens in a repository until you enable it (`grovekeeper enable graph` or `grovekeeper enable memory`). The one exception is a single operation you or an agent request explicitly with `--once` (MCP `allow_once`): a graph operation then builds the graph in `.grovekeeper/` and the fact cache in the common Git directory, as it would in an enabled repository, but records no metrics. Such a repository is not registered, so `uninstall --purge` does not find it; `grovekeeper enable off PATH` there removes those files. Installing grovekeeper registers it with your coding-agent harnesses and enables no repository.
 
 ## What it reads
 

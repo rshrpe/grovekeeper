@@ -204,20 +204,38 @@ pub fn schema(action: &str) -> Option<(Value, Vec<&'static str>, bool)> {
         }
         properties.insert(prop.name.to_string(), rule);
     }
-    Some((Value::Object(properties), definition.required.to_vec(), definition.writes))
+    Some((
+        Value::Object(properties),
+        definition.required.to_vec(),
+        definition.writes,
+    ))
 }
 
 fn field_description(name: &str) -> Option<&'static str> {
     Some(match name {
         "query" => "Required relevance terms for the current task.",
-        "include_audit" => "Also return the note's full metadata and audit history, for historical investigations only.",
+        "include_audit" => {
+            "Also return the note's full metadata and audit history, for historical investigations only."
+        }
         "source" => "Evidence or source context supporting this action.",
-        "verify_by" => "Optional UTC date (YYYY-MM-DD) by which the note should be re-verified against current source.",
-        "stale_after" => "Optional UTC date (YYYY-MM-DD) after which the note must not be relied on without re-verification.",
-        "scope" => "general (only when enabled, and only for accepted notes the user approved for all repositories) stores a lesson in General/Memory, searched after repository notes everywhere.",
-        "duplicate_ok" => "A save whose title nearly matches a current note is refused and returns those notes. Set true only after the user saw them and still wants a separate note.",
-        "confirmed" => "Must be true only after actual explicit user approval of this exact content or transition. Never infer approval.",
-        "confirmation" => "Context identifying the user's explicit approval; not a model-generated claim of permission.",
+        "verify_by" => {
+            "Optional UTC date (YYYY-MM-DD) by which the note should be re-verified against current source."
+        }
+        "stale_after" => {
+            "Optional UTC date (YYYY-MM-DD) after which the note must not be relied on without re-verification."
+        }
+        "scope" => {
+            "general (only when enabled, and only for accepted notes the user approved for all repositories) stores a lesson in General/Memory, searched after repository notes everywhere."
+        }
+        "duplicate_ok" => {
+            "A save whose title nearly matches a current note is refused and returns those notes. Set true only after the user saw them and still wants a separate note."
+        }
+        "confirmed" => {
+            "Must be true only after actual explicit user approval of this exact content or transition. Never infer approval."
+        }
+        "confirmation" => {
+            "Context identifying the user's explicit approval; not a model-generated claim of permission."
+        }
         _ => return None,
     })
 }

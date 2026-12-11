@@ -14,7 +14,6 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -74,7 +73,7 @@ impl Repo {
             own.strip_suffix(".git").unwrap_or(&own).to_string()
         };
         Ok(Repo {
-            id: hex(&Sha256::digest(common.as_os_str().as_bytes())),
+            id: hex(&Sha256::digest(crate::state::os_bytes(common.as_os_str()))),
             name: safe_name(&raw),
             common_git_dir: common.to_string_lossy().into_owned(),
             worktree: root.to_string_lossy().into_owned(),

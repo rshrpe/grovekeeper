@@ -123,7 +123,7 @@ grovekeeper query_graph . --json '{"question": "session parser"}'
 grovekeeper affected . --json '{"since": "origin/main"}'    # what a branch's changes affect
 grovekeeper memory search --json '{"query": "retry policy"}'
 grovekeeper dashboard              # an Obsidian Bases view of this repository's notes
-grovekeeper metrics summary        # recorded sessions, totals and medians per harness
+grovekeeper metrics summary        # totals and medians per harness, the newest 50 sessions (--limit, up to 200)
 grovekeeper metrics evidence --path . --branch my-branch   # one Markdown row per session
 grovekeeper metrics collect        # read new session files now (and refresh PR data with gh)
 grovekeeper config                 # the effective configuration and where each value came from
@@ -184,7 +184,7 @@ grovekeeper uninstall --purge      # also turn grovekeeper off everywhere and de
 
 `uninstall` restores each harness file that `install` changed byte for byte if nothing else changed it since, and otherwise removes only grovekeeper's block, server entry and hook entries from it. It removes the skill and its links, and the Git hooks of every enabled repository. If a step fails it carries on with the others, reports each failure, and exits non-zero at the end; fix the cause and run it again. Without `--purge`, repositories stay enabled (it prints the `grovekeeper enable off` command for each) and recorded data stays.
 
-`--purge` also turns grovekeeper off in every enabled repository (removing graphs, caches and `grovekeeper.*` Git config keys) and deletes what 0.2 created in `~/.local/state/grovekeeper/` and `~/.local/share/grovekeeper/`: the registry, the install manifest with its copies of your harness files as they were before install, the backups, the metrics database with its opt-out markers, and the skill. It does this only if every other step succeeded.
+`--purge` also turns grovekeeper off in every enabled repository (removing graphs, caches and `grovekeeper.*` Git config keys) and deletes what 0.2 created in `~/.local/state/grovekeeper/` and `~/.local/share/grovekeeper/`: the registry, the install manifest with its copies of your harness files as they were before install, the backups, the metrics database with its opt-out markers, and the skill. It does this only if every other step succeeded. It finds repositories through the registry, which lists only those enabled with `grovekeeper enable`: in a repository used only with `--once` (`allow_once`), or whose mode was set with `git config` by hand, run `grovekeeper enable off PATH` to remove its `.grovekeeper/` and fact cache. `enable off` deletes only the files grovekeeper wrote in `.grovekeeper/` and says so when it leaves anything else there, or a `.grovekeeper/` that Git tracks.
 
 - It **never deletes the memory vault**, wherever it is, and it keeps your configuration file.
 - Any other entry in those directories is kept and named, with the command to delete it. That includes `nudge/` in the state directory (0.1 and 0.2 write the same files there) and 0.1's `retirement/` and `backups/`, so the directories may remain.

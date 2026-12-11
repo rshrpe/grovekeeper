@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const SOURCES: [&str; 4] = ["github", "linear", "code-review", "other"];
 const SEVERITIES: [&str; 5] = ["critical", "high", "medium", "low", "unclassified"];
@@ -99,12 +100,6 @@ impl Store {
     }
 }
 
-fn parse_time(text: &str) -> Option<i64> {
-    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| t.unix_timestamp())
-}
-
 /// Git's answer to `args` run in the clone, trimmed, only when it succeeded.
 fn git_out(common: &Path, args: &[&str]) -> Option<String> {
     let output = git::run(common, args).ok()?;
@@ -163,24 +158,48 @@ fn github_repo(common: &Path) -> Option<(String, String)> {
     })
 }
 
+/// How long one `gh` call may take before it counts as failed.
+const GH_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Run `gh` as the user, with every `GIT_*` variable removed and prompts off.
-/// A missing or failing `gh` is `None`.
+/// A missing or failing `gh`, or one still running after `GH_TIMEOUT` (it is
+/// killed), is `None`.
 fn gh(args: &[&str]) -> Option<String> {
     let mut command = Command::new("gh");
     command
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             command.env_remove(key);
         }
     }
-    let output = command.output().ok()?;
-    output
-        .status
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read while waiting, so a full pipe cannot stall `gh`.
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut bytes).map(|_| bytes)
+    });
+    let deadline = Instant::now() + GH_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?.ok()?;
+    status
         .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+        .then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[derive(Deserialize, Default)]
@@ -387,12 +406,12 @@ pub fn refresh(store: &mut Store, repo_key: &str, use_gh: bool) -> Result<usize>
         let pr = prs.as_ref().and_then(|list| {
             list.iter()
                 .filter(|pr| pr.head == branch)
-                .max_by_key(|pr| parse_time(&pr.created))
+                .max_by_key(|pr| crate::clock::rfc3339_seconds(&pr.created))
         });
         if let Some(pr) = pr {
             item.pr_number = Some(pr.number);
-            item.handoff = parse_time(&pr.created);
-            item.merged_at = pr.merged.as_deref().and_then(parse_time);
+            item.handoff = crate::clock::rfc3339_seconds(&pr.created);
+            item.merged_at = pr.merged.as_deref().and_then(crate::clock::rfc3339_seconds);
             if item.merged_at.is_some() {
                 item.state = "merged".into();
                 if let Some(oid) = pr.merge_commit.as_ref().filter(|o| !o.oid.is_empty()) {
@@ -413,7 +432,9 @@ pub fn refresh(store: &mut Store, repo_key: &str, use_gh: bool) -> Result<usize>
                 item.rework_commits = Some(
                     pr.commits
                         .iter()
-                        .filter(|c| parse_time(&c.date).is_some_and(|t| t > handoff))
+                        .filter(|c| {
+                            crate::clock::rfc3339_seconds(&c.date).is_some_and(|t| t > handoff)
+                        })
                         .count() as u64,
                 );
                 item.rework_sessions = Some(

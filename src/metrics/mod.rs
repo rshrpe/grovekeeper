@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use store::{Hash, Seen, Session, Store};
 
 /// Files larger than this are left for `enable` or a full collect when a budget is set.
@@ -132,11 +132,24 @@ pub(crate) fn hashed_id(name: &str) -> String {
     format!("h{}", &blake3::hash(name.as_bytes()).to_hex()[..32])
 }
 
-pub(crate) fn timestamp(text: &str) -> Option<i64> {
-    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| t.unix_timestamp())
+/// An id made by `hashed_id`.
+fn is_hashed_id(text: &str) -> bool {
+    text.len() == 33
+        && text.starts_with('h')
+        && text[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+
+/// Whether Git accepts `branch` as a branch name. (`check-ref-format` takes
+/// no `--end-of-options`; the `refs/heads/` prefix keeps the name from being
+/// read as an option.)
+fn valid_branch(root: &Path, branch: &str) -> bool {
+    git::run(root, &["check-ref-format", &format!("refs/heads/{branch}")])
+        .is_ok_and(|output| output.status.success())
+}
+
+pub(crate) use crate::clock::rfc3339_seconds as timestamp;
 
 /// A file extension safe to store: short, alphanumeric, lower-cased.
 pub(crate) fn extension(path: &str) -> Option<String> {
@@ -543,12 +556,6 @@ fn stat(path: &Path) -> Option<(u64, i64)> {
     Some((size, mtime_ns as i64))
 }
 
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i64)
-}
-
 /// The sessions to look at: those of the given paths, or every session of
 /// every harness with a parser.
 fn sessions<'a>(
@@ -610,6 +617,15 @@ fn sessions<'a>(
     Ok(found)
 }
 
+/// Metrics are session data: nothing is collected or read while the session
+/// is off (the environment's `GROVEKEEPER_SESSION=off` included).
+pub fn require_session_on(session: SessionMode) -> Result<()> {
+    if session == SessionMode::Off || SessionMode::from_environment()? == SessionMode::Off {
+        return Err(policy::Denied("grovekeeper is disabled for this session".into()).into());
+    }
+    Ok(())
+}
+
 /// Why a metrics operation did nothing.
 pub const DISABLED: &str = "metrics are disabled ([metrics] enabled = false)";
 
@@ -638,10 +654,12 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
     }
     let recent_ns = opts
         .skip_recent
-        .map(|d| now_ns().saturating_sub(d.as_nanos() as i64));
+        .map(|d| (crate::clock::now_ns() as i64).saturating_sub(d.as_nanos() as i64));
 
     let mut jobs = Vec::new();
-    'discover: for (parser, name, paths) in sessions(&parsers, opts.paths.as_deref(), opts.deadline)? {
+    'discover: for (parser, name, paths) in
+        sessions(&parsers, opts.paths.as_deref(), opts.deadline)?
+    {
         let mut files = Vec::new();
         for path in paths {
             if past(opts.deadline) {
@@ -986,12 +1004,16 @@ pub fn record_event(
                 .ok_or_else(|| anyhow::anyhow!("detached HEAD: give a branch or a session"))?,
         ),
     };
-    for (name, value) in [("branch", &branch), ("session", &session)] {
-        if let Some(value) = value
-            && (value.is_empty() || value.len() > 255 || value.chars().any(char::is_control))
-        {
-            bail!("{name} must be 1 to 255 printable characters");
-        }
+    if let Some(session) = &session
+        && !is_session_id(session)
+        && !is_hashed_id(session)
+    {
+        bail!("session must be a session id (a UUID, or h and 32 hex digits)");
+    }
+    if let Some(branch) = &branch
+        && (branch.len() > 255 || !valid_branch(&policy.worktree_root, branch))
+    {
+        bail!("branch must be a valid Git branch name of at most 255 bytes");
     }
     store.record_event(
         kind,
@@ -1021,12 +1043,29 @@ pub fn forget(store: &mut Store, repo: Option<&Path>) -> Result<usize> {
     })
 }
 
-#[derive(Default)]
+/// Sessions listed by `summary` unless asked for another number.
+pub const SUMMARY_LIMIT: usize = 50;
+/// The most sessions `summary` lists; totals and medians cover all of them.
+pub const SUMMARY_MAX_LIMIT: usize = 200;
+
 pub struct SummaryFilter {
     pub repo: Option<PathBuf>,
     pub harness: Option<String>,
     /// Unix seconds; sessions that started earlier are left out.
     pub since: Option<i64>,
+    /// How many of the newest sessions to list (clamped to 1..=`SUMMARY_MAX_LIMIT`).
+    pub limit: usize,
+}
+
+impl Default for SummaryFilter {
+    fn default() -> Self {
+        SummaryFilter {
+            repo: None,
+            harness: None,
+            since: None,
+            limit: SUMMARY_LIMIT,
+        }
+    }
 }
 
 /// Parse `YYYY-MM-DD` as midnight UTC in Unix seconds.
@@ -1121,10 +1160,15 @@ pub fn summary(store: &Store, filter: &SummaryFilter) -> Result<serde_json::Valu
         Some(text) => serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
         None => serde_json::Value::Null,
     };
+    let limit = filter.limit.clamp(1, SUMMARY_MAX_LIMIT);
+    // Newest first; the store returns them oldest first.
+    let list: Vec<&Session> = sessions.iter().rev().take(limit).collect();
     Ok(serde_json::json!({
         "sessions": sessions.len(),
         "harnesses": harnesses,
         "last_collect": last_collect,
-        "list": sessions,
+        "list_total": sessions.len(),
+        "list_truncated": sessions.len() > list.len(),
+        "list": list,
     }))
 }

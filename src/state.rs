@@ -1,11 +1,13 @@
 //! Grovekeeper's own directories and atomic file writes.
 
 use anyhow::{Context, Result, bail};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// An XDG base directory: the variable when it is absolute (relative values are
 /// ignored, as the specification requires), else `$HOME/<default>`.
@@ -31,10 +33,6 @@ pub fn private_dir(path: PathBuf) -> Result<PathBuf> {
     };
     made().with_context(|| format!("cannot create {}", path.display()))?;
     Ok(path)
-}
-
-pub fn config_dir() -> Result<PathBuf> {
-    private_dir(base("XDG_CONFIG_HOME", ".config")?.join("grovekeeper"))
 }
 
 pub fn state_dir() -> Result<PathBuf> {
@@ -333,6 +331,22 @@ pub fn open_regular(path: &Path, create: bool) -> std::io::Result<fs::File> {
     } else {
         options.read(true);
     }
+    regular(options, path)
+}
+
+/// `open_regular` for reading and writing, created (`0600`) when missing.
+pub fn open_regular_rw(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600);
+    regular(options, path)
+}
+
+fn regular(mut options: OpenOptions, path: &Path) -> std::io::Result<fs::File> {
     let file = options
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -343,6 +357,97 @@ pub fn open_regular(path: &Path, create: bool) -> std::io::Result<fs::File> {
         )));
     }
     Ok(file)
+}
+
+/// Open `path` for reading without following a final symlink and without
+/// blocking on a FIFO; the caller checks what it opened.
+pub fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Open the directory `path` (never through a final symlink), to lock it or
+/// compare its identity.
+pub fn open_dir_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path)
+}
+
+/// Create the directory `path` with mode `0700` (and, with `recursive`, its
+/// missing parents with the same mode).
+pub fn create_private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(recursive)
+        .mode(0o700)
+        .create(path)
+}
+
+/// The device and inode a file's metadata names.
+pub fn dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// The raw bytes of an OS string.
+pub fn os_bytes(text: &OsStr) -> &[u8] {
+    text.as_bytes()
+}
+
+/// Wait up to `wait` for standard input to be readable, then read what is
+/// there into `buffer`, bypassing Rust's buffered stdin. `Ok(None)` when
+/// nothing arrived in time or a signal interrupted the wait; `Ok(Some(0))` at
+/// the end of input.
+pub fn read_stdin_within(buffer: &mut [u8], wait: Duration) -> std::io::Result<Option<usize>> {
+    let interrupted = |error: &std::io::Error| error.kind() == std::io::ErrorKind::Interrupted;
+    let mut poll = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let timeout = wait.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: one valid pollfd for the duration of the call.
+    let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        return if interrupted(&error) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    if ready == 0 {
+        return Ok(None);
+    }
+    // SAFETY: `buffer` is a valid writable buffer of the given length.
+    let read = unsafe { libc::read(0, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        return if interrupted(&error) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(Some(read as usize))
+}
+
+/// SIGTERM deliveries, for a server running in a Tokio runtime.
+pub fn sigterm() -> std::io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+
+/// `text` as one POSIX shell word: unchanged when it holds only characters
+/// that are safe unquoted, else in single quotes.
+pub fn shell_quote(text: &str) -> String {
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&b);
+    if !text.is_empty() && text.bytes().all(safe) {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// The whole of a regular file (no symlink followed), or `None` past `limit` bytes.

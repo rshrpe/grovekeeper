@@ -257,7 +257,7 @@ pub fn uninstall(purge: bool) -> Result<()> {
         Ok(bin) => {
             println!(
                 "to remove the program: rm {} (or `cargo uninstall grovekeeper` if you installed it with cargo)",
-                shell_quote(&bin.to_string_lossy())
+                state::shell_quote(&bin.to_string_lossy())
             );
             println!("{}", installer_leftovers(bin.parent()));
         }
@@ -472,10 +472,13 @@ fn uninstall_steps(purge: bool) -> Result<usize> {
                 println!("warning: {error:#}; nothing was purged");
                 failures += 1;
             }
-            Ok(()) => {
+            Ok(notes) => {
                 println!(
                     "grovekeeper is off in every registered repository; its graphs, caches and keys are gone"
                 );
+                for note in notes {
+                    println!("note: {note}");
+                }
                 if let Err(error) = purge_own(vault.expect("loaded for purge")) {
                     println!("warning: purge stopped: {error:#}");
                     failures += 1;
@@ -496,7 +499,7 @@ fn uninstall_steps(purge: bool) -> Result<usize> {
                 let path = repo.live_worktree().unwrap_or(&repo.common_dir);
                 println!(
                     "  grovekeeper enable off {}",
-                    shell_quote(&path.to_string_lossy())
+                    state::shell_quote(&path.to_string_lossy())
                 );
             }
         }
@@ -539,7 +542,7 @@ fn purge_own(vault: PathBuf) -> Result<()> {
     let data_dir = state::data_path()?;
     let nudge = state_dir.join("nudge");
     let version = env!("CARGO_PKG_VERSION");
-    let quoted = |path: &Path| shell_quote(&path.to_string_lossy());
+    let quoted = |path: &Path| state::shell_quote(&path.to_string_lossy());
     let keep = [vault, data_dir.join("vault")];
     state::purge(&STATE_OWN, &DATA_OWN, &keep, |done| match done {
         state::Purged::Deleted(path) => println!("deleted {}", path.display()),
@@ -861,7 +864,7 @@ fn plan_mcp(plan: &mut Plan, h: &Harness, bin: &Path) -> Result<()> {
                 plan.note(format!(
                     "claude: the claude command is not on PATH; register the MCP server with:\n  \
                      claude mcp add-json --scope user {SERVER} {}",
-                    shell_quote(&server.to_string())
+                    state::shell_quote(&server.to_string())
                 ));
             } else {
                 plan.change(
@@ -996,16 +999,6 @@ fn codex_remove(text: &str) -> Result<Option<String>> {
 }
 
 // Hooks ---------------------------------------------------------------------------
-
-/// A path as one shell word.
-fn shell_quote(text: &str) -> String {
-    let safe = |b: u8| b.is_ascii_alphanumeric() || b"@%+=:,./_-".contains(&b);
-    if !text.is_empty() && text.bytes().all(safe) {
-        text.to_string()
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-}
 
 /// The first shell word of `text` (quotes removed) and the rest.
 pub(crate) fn split_word(text: &str) -> (String, &str) {
@@ -1185,7 +1178,7 @@ fn plan_hooks(
             h.name
         ));
     }
-    let bin = shell_quote(&bin.to_string_lossy());
+    let bin = state::shell_quote(&bin.to_string_lossy());
     let mut wanted: Vec<(&Event, Option<String>)> = Vec::new();
     if h.has_session_start {
         let recall = if opts.recall { " --recall" } else { "" };
@@ -1665,7 +1658,7 @@ fn apply(plan: &Plan, home: &Path, skill_dir: &Path, undo: bool) -> Result<Appli
 
 /// What a user can do instead of a failed uninstall step.
 fn by_hand(action: &Action) -> String {
-    let quoted = |path: &Path| shell_quote(&path.to_string_lossy());
+    let quoted = |path: &Path| state::shell_quote(&path.to_string_lossy());
     match action {
         Action::ClaudeRemove => {
             format!("remove it by hand: claude mcp remove --scope user {SERVER}")

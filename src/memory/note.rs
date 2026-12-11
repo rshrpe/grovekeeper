@@ -6,9 +6,8 @@ use super::{Repo, fail, is_space};
 use crate::state;
 use anyhow::Result;
 use serde_json::{Map, Value};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 pub const KINDS: [&str; 3] = ["decision", "fact", "lesson"];
@@ -451,10 +450,7 @@ pub fn open_dir_within(
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(vault)?;
+            state::create_private_dir(vault, true)?;
             vault.canonicalize()?
         }
         Err(e) => return Err(e),
@@ -468,7 +464,7 @@ pub fn open_dir_within(
         };
         current.push(part);
         if create {
-            match fs::DirBuilder::new().mode(0o700).create(&current) {
+            match state::create_private_dir(&current, false) {
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
                 _ => {}
             }
@@ -480,10 +476,7 @@ pub fn open_dir_within(
             Err(e) => return Err(e),
         }
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(&current)?;
+    let file = state::open_dir_nofollow(&current)?;
     // Confinement: the directory opened is the one its canonical path names,
     // and that path lies inside the vault.
     let opened = file.metadata()?;
@@ -491,7 +484,7 @@ pub fn open_dir_within(
     let reached = fs::metadata(&resolved)?;
     if resolved != current
         || !resolved.starts_with(&root)
-        || (opened.dev(), opened.ino()) != (reached.dev(), reached.ino())
+        || state::dev_ino(&opened) != state::dev_ino(&reached)
     {
         return Err(not_a_directory(&current));
     }
@@ -529,10 +522,7 @@ pub fn open_dir_within(
 
 /// Open `name` in `dir` for reading: a regular file, never through a symlink.
 pub fn read_file(dir: &Path, name: &str, what: &str) -> Result<String> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join(name))?;
+    let mut file = state::open_nofollow(&dir.join(name))?;
     if !file.metadata()?.file_type().is_file() {
         return Err(fail(format!("{what} must be a regular file")));
     }

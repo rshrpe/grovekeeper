@@ -69,8 +69,16 @@ pub struct Store {
     conn: Connection,
 }
 
+const DIR: &str = "metrics";
+const FILE: &str = "metrics.sqlite";
+
 pub fn path() -> Result<PathBuf> {
-    Ok(state::private_dir(state::state_dir()?.join("metrics"))?.join("metrics.sqlite"))
+    Ok(state::private_dir(state::state_dir()?.join(DIR))?.join(FILE))
+}
+
+/// Whether the database exists; creates nothing.
+pub fn exists() -> bool {
+    state::state_path().is_ok_and(|state| state.join(DIR).join(FILE).exists())
 }
 
 fn join_hashes(hashes: &[Hash]) -> Vec<u8> {

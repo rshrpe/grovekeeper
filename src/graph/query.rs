@@ -131,7 +131,7 @@ pub fn execute(tool: &str, root: &Path, stored: &Stored, args: Value) -> Result<
         "god_nodes" => god_nodes(&ix, stored, parse(args)?),
         "graph_stats" => {
             parse::<NoArgs>(args)?;
-            Ok(graph_stats(stored))
+            Ok(graph_stats(root, stored))
         }
         "shortest_path" => shortest_path(&ix, parse(args)?),
         "import_cycles" => {
@@ -529,7 +529,7 @@ fn god_nodes(ix: &Index, stored: &Stored, args: GodNodes) -> Result<Value> {
 
 // --- graph_stats ---
 
-fn graph_stats(stored: &Stored) -> Value {
+fn graph_stats(root: &Path, stored: &Stored) -> Value {
     let graph = &stored.graph;
     let mut nodes: BTreeMap<NodeKind, usize> = BTreeMap::new();
     for n in &graph.nodes {
@@ -560,6 +560,7 @@ fn graph_stats(stored: &Stored) -> Value {
         "built_at": stored.built_at,
         "head": stored.head,
         "branch": stored.branch,
+        "ignore_file": super::files::ignore_rules(root).1,
     })
 }
 

@@ -177,7 +177,7 @@ fn with_state<T>(
     let name = blake3::hash(format!("{session}\0{agent}").as_bytes()).to_hex();
     let path = directory.join(format!("{}.json", &name[..32]));
     let created = !path.exists();
-    let mut file = open_state(&path).context("cannot open the nudge state")?;
+    let mut file = state::open_regular_rw(&path).context("cannot open the nudge state")?;
     let deadline = Instant::now() + LOCK_WAIT;
     while file.try_lock().is_err() {
         if Instant::now() >= deadline {
@@ -197,23 +197,6 @@ fn with_state<T>(
         collect_garbage(&directory);
     }
     Ok(result)
-}
-
-/// The counter file for reading and writing: `0600`, never through a link or a FIFO.
-fn open_state(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    Ok(file)
 }
 
 fn collect_garbage(directory: &Path) {

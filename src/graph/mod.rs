@@ -8,6 +8,7 @@ pub mod query;
 pub mod resolve;
 pub mod store;
 
+use crate::clock::now_ns;
 use anyhow::{Context, Result};
 use facts::{Cache, FileFacts, Hash, SymbolKind};
 use rayon::prelude::*;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use store::{IndexEntry, Stored};
 
 /// Version of the facts and graph formats; a mismatch means rebuild.
@@ -147,12 +148,6 @@ pub struct EnsureReport {
     pub unresolved: u32,
     pub elapsed_ms: u64,
     pub reason: String,
-}
-
-fn now_ns() -> i128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as i128)
 }
 
 /// The index hash of a file that could not be read.
@@ -550,8 +545,8 @@ fn report(stored: Option<&Stored>, state: State, reason: &str, started: Instant)
 pub fn ensure(root: &Path, deadline: Option<Instant>) -> Result<EnsureReport> {
     let started = Instant::now();
     let Some(_lock) = store::lock(root, deadline)? else {
-        let stored = store::load(root);
-        return Ok(report(stored.as_ref(), State::Stale, "deadline", started));
+        // The deadline has passed: the graph is not decoded just to count it.
+        return Ok(report(None, State::Stale, "deadline", started));
     };
     let previous = store::load(root);
     let stale = |previous: &Option<Stored>| {
@@ -573,7 +568,7 @@ pub fn ensure(root: &Path, deadline: Option<Instant>) -> Result<EnsureReport> {
                 stored.build_started_ns = build_started_ns;
                 stored.index = index;
                 // Best effort: the graph itself is unchanged either way.
-                let _ = store::save(root, &stored);
+                let _ = store::save_with(root, &stored, deadline.is_none());
             }
             return Ok(report(previous.as_ref(), State::Fresh, "fresh", started));
         }
@@ -597,8 +592,16 @@ pub fn ensure(root: &Path, deadline: Option<Instant>) -> Result<EnsureReport> {
                 parsed,
                 cache_hits,
             } => {
-                crate::registry::touch(root)?;
-                store::save(root, &stored)?;
+                // Best effort: the graph does not need the registry. With a
+                // deadline, a busy registry is skipped when it passes.
+                let _ = match deadline {
+                    Some(deadline) => crate::registry::touch_within(
+                        root,
+                        deadline.saturating_duration_since(Instant::now()),
+                    ),
+                    None => crate::registry::touch(root),
+                };
+                store::save_with(root, &stored, deadline.is_none())?;
                 if deadline.is_none() {
                     let keep: HashSet<Hash> = stored
                         .index

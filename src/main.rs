@@ -249,6 +249,10 @@ enum MetricsAction {
         /// Only sessions started on or after this date (YYYY-MM-DD, UTC).
         #[arg(long)]
         since: Option<String>,
+        /// List this many of the newest sessions (at most 200); totals and
+        /// medians cover all of them.
+        #[arg(long, default_value_t = grovekeeper::metrics::SUMMARY_LIMIT, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=grovekeeper::metrics::SUMMARY_MAX_LIMIT as u64))]
+        limit: usize,
     },
     /// Delete recorded metrics: of one repository, or all.
     Forget {
@@ -461,6 +465,14 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
 
 fn metrics(action: MetricsAction) -> anyhow::Result<()> {
     use grovekeeper::metrics;
+    if matches!(
+        action,
+        MetricsAction::Collect { .. }
+            | MetricsAction::Summary { .. }
+            | MetricsAction::Evidence { .. }
+    ) {
+        metrics::require_session_on(SessionMode::Default)?;
+    }
     let mut store = metrics::store::Store::open()?;
     let value = match action {
         MetricsAction::Collect { .. } if !metrics::enabled()? => serde_json::json!({
@@ -530,11 +542,13 @@ fn metrics(action: MetricsAction) -> anyhow::Result<()> {
             repo,
             harness,
             since,
+            limit,
         } => {
             let filter = metrics::SummaryFilter {
                 repo,
                 harness,
                 since: since.as_deref().map(metrics::parse_date).transpose()?,
+                limit,
             };
             metrics::summary(&store, &filter)?
         }
@@ -577,9 +591,24 @@ fn path_or_cwd(path: Option<PathBuf>) -> PathBuf {
     path.unwrap_or_else(|| Path::new(".").to_path_buf())
 }
 
+/// The harness hook commands: a harness may treat a failing hook as a refusal
+/// (Claude Code blocks the tool call on exit 2), so their argument errors,
+/// from a hook line written by another version, end quietly with 0.
+const HARNESS_HOOKS: [&str; 3] = ["session-start", "session-end", "nudge"];
+
 fn main() -> ExitCode {
     let started = std::time::Instant::now();
-    match run(Cli::parse(), started) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let command = std::env::args_os().nth(1);
+            if command.is_some_and(|c| HARNESS_HOOKS.iter().any(|h| c == *h)) {
+                return ExitCode::SUCCESS;
+            }
+            error.exit();
+        }
+    };
+    match run(cli, started) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let (report, denied) = grovekeeper::errors::report(&error);
