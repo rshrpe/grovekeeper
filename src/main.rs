@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use grovekeeper::policy::{Denied, Mode, SessionMode};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -25,18 +26,37 @@ enum Command {
     Enable {
         mode: ModeArg,
         path: Option<PathBuf>,
-        /// Install Git hooks (not yet available).
+        /// Install Git hook shims that chain to the repository's own hooks.
         #[arg(long)]
         hooks: bool,
         /// Skip the metrics backfill.
         #[arg(long)]
         no_backfill: bool,
     },
+    /// Git hook shims.
+    Hooks {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+    /// Run by the Git hook shims.
+    #[command(hide = true)]
+    HookDispatch {
+        state: PathBuf,
+        hook: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
         path: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum HooksAction {
+    /// Show whether the shims are installed and working.
+    Status { path: Option<PathBuf> },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,6 +95,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             };
             let report = grovekeeper::enable::set(&path_or_cwd(path), mode, hooks, !no_backfill)?;
             println!("{}", report.message);
+        }
+        Command::Hooks {
+            action: HooksAction::Status { path },
+        } => {
+            let root = grovekeeper::git::root(&path_or_cwd(path))?;
+            let status = grovekeeper::hooks::status(&root)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            if status.conflict.is_some() {
+                std::process::exit(1);
+            }
+        }
+        Command::HookDispatch { state, hook, args } => {
+            std::process::exit(grovekeeper::hooks::dispatch(&state, &hook, &args));
         }
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;

@@ -1,7 +1,7 @@
 //! Enabling and disabling a repository.
 
 use crate::policy::{GENERAL_MEMORY_KEY, MODE_KEY, Mode};
-use crate::{config, git, registry};
+use crate::{config, git, hooks, registry};
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::fs;
@@ -63,7 +63,9 @@ fn belongs_elsewhere(path: &Path, common: &Path) -> bool {
 /// Remove everything grovekeeper placed for a repository and its registry entry.
 fn retire(root: Option<&Path>, common: &Path) -> Result<()> {
     let worktrees = known_worktrees(root, common)?;
-    // Git hooks are uninstalled here once they exist (Task 3).
+    if common.is_dir() && hooks::is_installed(common) {
+        hooks::uninstall(root.unwrap_or(common))?;
+    }
     remove_files(common, &worktrees)?;
     registry::update(|registry| registry.remove(common))
 }
@@ -118,7 +120,7 @@ pub fn set(path: &Path, mode: Mode, hooks: bool, backfill: bool) -> Result<Enabl
                 );
             }
             if hooks {
-                lines.push("Git hooks are not yet available; none were installed.".into());
+                lines.push(hooks::install(&root)?);
             }
             // The metrics backfill (Task 12) runs here when `backfill` is set.
             let _ = backfill;
