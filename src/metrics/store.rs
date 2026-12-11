@@ -86,10 +86,7 @@ fn join_hashes(hashes: &[Hash]) -> Vec<u8> {
 }
 
 fn split_hashes(bytes: &[u8]) -> Vec<Hash> {
-    bytes
-        .chunks_exact(32)
-        .map(|chunk| chunk.try_into().expect("32-byte chunk"))
-        .collect()
+    bytes.as_chunks::<32>().0.to_vec()
 }
 
 fn join_pairs(pairs: &[(Hash, Hash)]) -> Vec<u8> {
@@ -102,7 +99,9 @@ fn join_pairs(pairs: &[(Hash, Hash)]) -> Vec<u8> {
 
 fn split_pairs(bytes: &[u8]) -> Vec<(Hash, Hash)> {
     bytes
-        .chunks_exact(64)
+        .as_chunks::<64>()
+        .0
+        .iter()
         .map(|chunk| {
             let (a, b) = chunk.split_at(32);
             (
