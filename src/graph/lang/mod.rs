@@ -1,12 +1,15 @@
 //! Languages and the dispatch from source text to facts.
 
+mod c;
+mod java;
 mod python;
+mod rust;
 
-use super::facts::{FileFacts, Ref, Symbol};
+use super::facts::{FileFacts, Ref, RefKind, Symbol, SymbolKind};
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
-use tree_sitter::{Language, ParseOptions, Parser, Tree};
+use tree_sitter::{Language, Node, ParseOptions, Parser, Tree};
 
 pub const MAX_SOURCE_BYTES: usize = 1 << 20;
 /// Deepest syntax nesting an extractor walks; deeper nodes are skipped and the
@@ -77,6 +80,9 @@ pub fn extract(lang: Lang, source: &[u8]) -> FileFacts {
 fn grammar(lang: Lang) -> Option<Language> {
     match lang {
         Lang::Python => Some(tree_sitter_python::LANGUAGE.into()),
+        Lang::Java => Some(tree_sitter_java::LANGUAGE.into()),
+        Lang::C => Some(tree_sitter_c::LANGUAGE.into()),
+        Lang::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
         // Grammars for the other languages arrive with their extractors.
         _ => None,
     }
@@ -120,12 +126,123 @@ fn extract_text(lang: Lang, text: &str) -> FileFacts {
     };
     let mut facts = match lang {
         Lang::Python => python::extract(&tree, text.as_bytes()),
+        Lang::Java => java::extract(&tree, text.as_bytes()),
+        Lang::C => c::extract(&tree, text.as_bytes()),
+        Lang::Rust => rust::extract(&tree, text.as_bytes()),
         _ => FileFacts::empty(lang),
     };
     if tree.root_node().has_error() && facts.error.is_none() {
         facts.error = Some("parse_error".to_string());
     }
     facts
+}
+
+/// What every extractor shares: building facts from syntax nodes.
+struct Builder<'a> {
+    source: &'a [u8],
+    facts: FileFacts,
+    /// Qualifier of top-level symbols (a Java package); empty for none.
+    prefix: String,
+}
+
+impl<'a> Builder<'a> {
+    fn new(lang: Lang, source: &'a [u8]) -> Self {
+        Self {
+            source,
+            facts: FileFacts::empty(lang),
+            prefix: String::new(),
+        }
+    }
+
+    fn text(&self, node: Node) -> String {
+        node.utf8_text(self.source).unwrap_or("").to_string()
+    }
+
+    /// Source text of a name or path with whitespace removed.
+    fn squeezed(&self, node: Node) -> String {
+        self.text(node)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    /// False, and the file is marked `parse_error`, when `depth` passes `MAX_DEPTH`.
+    fn enter(&mut self, depth: usize) -> bool {
+        if depth > MAX_DEPTH {
+            self.facts.error = Some("parse_error".to_string());
+            return false;
+        }
+        true
+    }
+
+    fn kind_of(&self, symbol: Option<u32>) -> Option<SymbolKind> {
+        symbol.map(|s| self.facts.symbols[s as usize].kind)
+    }
+
+    fn add_ref(&mut self, kind: RefKind, from: Option<u32>, target: String, node: Node) {
+        if target.is_empty() {
+            return;
+        }
+        self.facts.refs.push(Ref {
+            kind,
+            from,
+            target,
+            line: node.start_position().row as u32 + 1,
+        });
+    }
+
+    /// A symbol named `name` inside `parent`, qualified with `separator`.
+    fn add_symbol(
+        &mut self,
+        node: Node,
+        name: String,
+        kind: SymbolKind,
+        parent: Option<u32>,
+        separator: &str,
+    ) -> u32 {
+        let scope = match parent {
+            Some(p) => self.facts.symbols[p as usize].qualified.as_str(),
+            None => self.prefix.as_str(),
+        };
+        let qualified = if scope.is_empty() {
+            name.clone()
+        } else {
+            format!("{scope}{separator}{name}")
+        };
+        self.add_qualified(node, name, qualified, kind, parent)
+    }
+
+    fn add_qualified(
+        &mut self,
+        node: Node,
+        name: String,
+        qualified: String,
+        kind: SymbolKind,
+        parent: Option<u32>,
+    ) -> u32 {
+        self.facts.symbols.push(Symbol {
+            name,
+            qualified,
+            kind,
+            line_start: node.start_position().row as u32 + 1,
+            line_end: node.end_position().row as u32 + 1,
+            parent,
+        });
+        self.facts.symbols.len() as u32 - 1
+    }
+}
+
+/// A syntax walker: `visit` handles the node kinds a language cares about.
+trait Visitor {
+    /// `scope` is the enclosing symbol; `depth` counts from the root.
+    fn visit(&mut self, node: Node, scope: Option<u32>, depth: usize);
+
+    fn children(&mut self, node: Node, scope: Option<u32>, depth: usize) {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            self.visit(child, scope, depth + 1);
+        }
+    }
 }
 
 /// Frontmatter and `<script>` bodies, each with the line it starts on (0-based).
