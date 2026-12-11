@@ -97,6 +97,28 @@ enum Command {
     GetSection(ToolArgs),
     /// Graph tools: compare with another worktree of the clone (args: other_path, limit).
     Diff(ToolArgs),
+    /// Memory vault tools (args as --json): search {query, limit, include_history},
+    /// get {id, include_audit}, save, accept, supersede, verify (writes need
+    /// confirmed and confirmation), lint.
+    Memory {
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(grovekeeper::memory::ACTIONS))]
+        action: String,
+        path: Option<PathBuf>,
+        /// Treat this one operation as permitted.
+        #[arg(long)]
+        once: bool,
+        /// Action arguments as a JSON object.
+        #[arg(long)]
+        json: Option<String>,
+    },
+    /// Write the Obsidian Bases dashboard of this repository's memory notes;
+    /// never overwrites a changed copy.
+    Dashboard {
+        path: Option<PathBuf>,
+        /// Treat this one operation as permitted.
+        #[arg(long)]
+        once: bool,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -248,6 +270,38 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
         Command::Affected(a) => tool("affected", a)?,
         Command::GetSection(a) => tool("get_section", a)?,
         Command::Diff(a) => tool("diff", a)?,
+        Command::Memory {
+            action,
+            path,
+            once,
+            json,
+        } => {
+            let args = match json {
+                Some(text) => serde_json::from_str(&text).map_err(|e| {
+                    anyhow::Error::from(grovekeeper::memory::RequestError {
+                        reason: format!("input is not valid JSON: {e}"),
+                        duplicates: Vec::new(),
+                    })
+                })?,
+                None => serde_json::Value::Null,
+            };
+            let result = grovekeeper::memory::handle(
+                &action,
+                &path_or_cwd(path),
+                args,
+                SessionMode::Default,
+                once,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Dashboard { path, once } => {
+            let result = grovekeeper::memory::dashboard::write(
+                &path_or_cwd(path),
+                SessionMode::Default,
+                once,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
@@ -282,12 +336,17 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let denied = error.downcast_ref::<Denied>().is_some();
+            let memory = error.downcast_ref::<grovekeeper::memory::RequestError>();
             let kind = match error.downcast_ref::<grovekeeper::graph::query::Failure>() {
                 Some(failure) => failure.kind,
                 None if denied => "denied",
+                None if memory.is_some() => "invalid_memory_request",
                 None => "error",
             };
-            let report = serde_json::json!({ "error": kind, "reason": format!("{error:#}") });
+            let mut report = serde_json::json!({ "error": kind, "reason": format!("{error:#}") });
+            if let Some(memory) = memory.filter(|m| !m.duplicates.is_empty()) {
+                report["duplicates"] = memory.duplicates.clone().into();
+            }
             eprintln!("{report}");
             if denied {
                 ExitCode::from(5)

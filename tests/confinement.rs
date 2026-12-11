@@ -133,3 +133,88 @@ fn affected_since_takes_only_commits() {
         "a real commit is accepted"
     );
 }
+
+/// Run the binary for a memory action in an isolated environment; the parsed
+/// stdout on success, the parsed error report otherwise.
+fn memory(
+    base: &Path,
+    root: &Path,
+    action: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let output = Command::new(env!("CARGO_BIN_EXE_grovekeeper"))
+        .args(["memory", action])
+        .arg(root)
+        .args(["--json", &args.to_string()])
+        .env("HOME", base.join("home"))
+        .env("XDG_CONFIG_HOME", base.join("config"))
+        .env("XDG_STATE_HOME", base.join("state"))
+        .env("XDG_DATA_HOME", base.join("data"))
+        .env("GROVEKEEPER_MEMORY_VAULT", base.join("vault"))
+        .env_remove("GROVEKEEPER_SESSION")
+        .output()
+        .unwrap();
+    if output.status.success() {
+        Ok(serde_json::from_slice(&output.stdout).unwrap())
+    } else {
+        Err(serde_json::from_slice(&output.stderr).unwrap())
+    }
+}
+
+#[test]
+fn memory_ids_and_links_stay_inside_the_vault() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("repo");
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "grovekeeper.mode", "memory"]);
+    let approval = |extra: serde_json::Value| {
+        let mut args = json!({ "source": "s", "recorded_by": "manual",
+                               "confirmed": true, "confirmation": "Example approval" });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let saved = memory(
+        &base,
+        &root,
+        "save",
+        approval(
+            json!({ "kind": "fact", "title": "Example note", "content": "Example.",
+                         "status": "accepted" }),
+        ),
+    )
+    .unwrap();
+    let id = saved["note"]["id"].as_str().unwrap().to_string();
+    let note = std::path::PathBuf::from(saved["note"]["path"].as_str().unwrap());
+    let memory_dir = note.parent().unwrap();
+
+    // A valid note outside the vault, linked into the memory directory.
+    let linked = "00000000-0000-4000-8000-000000000001";
+    let outside = base.join("outside.md");
+    let text = fs::read_to_string(&note).unwrap().replace(&id, linked);
+    fs::write(&outside, &text).unwrap();
+    std::os::unix::fs::symlink(&outside, memory_dir.join(format!("{linked}.md"))).unwrap();
+    let before = fs::read_to_string(&note).unwrap();
+
+    for bad in ["../x", "a/b", linked] {
+        let error = memory(&base, &root, "get", json!({ "id": bad })).unwrap_err();
+        assert_eq!(
+            error["error"], "invalid_memory_request",
+            "get {bad}: {error}"
+        );
+        for (target, replacement) in [(bad, id.as_str()), (id.as_str(), bad)] {
+            let args = approval(json!({ "id": target, "replacement_id": replacement }));
+            let error = memory(&base, &root, "supersede", args).unwrap_err();
+            assert_eq!(
+                error["error"], "invalid_memory_request",
+                "supersede {target} by {replacement}: {error}"
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(&outside).unwrap(), text);
+    assert_eq!(fs::read_to_string(&note).unwrap(), before);
+    assert!(!base.join("x").exists() && !base.join("vault/x").exists());
+}
