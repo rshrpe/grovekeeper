@@ -31,7 +31,7 @@ pub struct Community {
     pub size: u32,
 }
 
-/// Whole-graph results (filled by Task 8's analysis).
+/// Whole-graph results of `analyze::analyze`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Analysis {
     pub communities: Vec<Community>,

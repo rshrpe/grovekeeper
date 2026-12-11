@@ -79,6 +79,8 @@ enum DebugAction {
     Facts { file: PathBuf },
     /// Print one node of the stored graph with its edges.
     Node { path: PathBuf, id: String },
+    /// Print the stored analysis (communities, hub nodes, import cycles) as JSON.
+    Analysis { path: Option<PathBuf> },
 }
 
 #[derive(Subcommand)]
@@ -171,6 +173,15 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             let incoming = edges(&|e| (e.to == id).then_some(&e.from));
             let report = serde_json::json!({ "node": node, "out": out, "in": incoming });
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Debug {
+            action: DebugAction::Analysis { path },
+        } => {
+            let policy = policy::require_graph(&path_or_cwd(path), SessionMode::Default, false)?;
+            grovekeeper::graph::store::check_untracked(&policy.worktree_root)?;
+            let stored = grovekeeper::graph::store::load(&policy.worktree_root)
+                .ok_or_else(|| anyhow::anyhow!("no graph; run grovekeeper ensure"))?;
+            println!("{}", serde_json::to_string_pretty(&stored.analysis)?);
         }
         Command::Status { path, once } => {
             let policy = policy::require_graph(&path_or_cwd(path), SessionMode::Default, once)?;

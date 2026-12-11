@@ -1,5 +1,6 @@
 //! Per-worktree code graphs, assembled from cached per-file facts.
 
+pub mod analyze;
 pub mod facts;
 pub mod files;
 pub mod lang;
@@ -14,10 +15,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use store::{Analysis, IndexEntry, Stored};
+use store::{IndexEntry, Stored};
 
 /// Version of the facts and graph formats; a mismatch means rebuild.
-pub const ENGINE_VERSION: u32 = 3;
+pub const ENGINE_VERSION: u32 = 4;
 
 /// Git's racy-timestamp window: a file modified this close to (or after) the
 /// start of the build that indexed it is hashed on every check.
@@ -432,9 +433,8 @@ fn build_once(root: &Path, cache: &Cache, deadline: Option<Instant>) -> Result<A
         });
         index.push(file.entry);
     }
-    let graph = resolve::assemble(&inputs);
-    // Task 8 fills the analysis (communities, hub nodes, import cycles).
-    let analysis = Analysis::default();
+    let mut graph = resolve::assemble(&inputs);
+    let analysis = analyze::analyze(&mut graph);
 
     // Re-stat: anything that moved since it was read may have torn the graph.
     let again = files::enumerate(root)?;
