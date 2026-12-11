@@ -160,6 +160,29 @@ enum MetricsAction {
         #[arg(long = "path", value_name = "FILE")]
         paths: Vec<PathBuf>,
     },
+    /// Record an event for a branch or session of an enabled repository.
+    Record {
+        /// task_category or review_findings.
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        path: PathBuf,
+        /// Defaults to the checked-out branch when no session is given.
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        /// The event's fields as a JSON object.
+        #[arg(long)]
+        json: String,
+    },
+    /// One Markdown row per recorded session of a branch.
+    Evidence {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        branch: String,
+    },
     /// Recorded sessions with totals and medians per harness.
     Summary {
         /// Only this repository.
@@ -351,9 +374,66 @@ fn metrics(action: MetricsAction) -> anyhow::Result<()> {
                 paths: (!paths.is_empty()).then_some(paths),
                 ..metrics::CollectOpts::default()
             };
+            let full = opts.paths.is_none();
             let report = metrics::collect(&mut store, opts)?;
             metrics::warn_unreadable_markers(&report);
-            serde_json::to_value(report)?
+            let mut value = serde_json::to_value(report)?;
+            if full {
+                // Only a full collect (never a hook) runs Git and `gh` and writes reports.
+                value["work_items"] = metrics::workitems::refresh_all(&mut store)?.into();
+                value["reports"] = metrics::report::weekly(&store)?
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .into();
+            }
+            value
+        }
+        MetricsAction::Record {
+            kind,
+            path,
+            branch,
+            session,
+            json,
+        } => {
+            let payload: serde_json::Value = serde_json::from_str(&json)
+                .map_err(|e| anyhow::anyhow!("--json is not valid JSON: {e}"))?;
+            let policy = policy::require_graph(&path, SessionMode::Default, false)?;
+            let repo = grovekeeper::memory::Repo::of(&policy.worktree_root)?;
+            let branch =
+                match (&branch, &session) {
+                    (Some(branch), _) => Some(branch.clone()),
+                    (None, Some(_)) => None,
+                    (None, None) => Some(repo.branch.clone().ok_or_else(|| {
+                        anyhow::anyhow!("detached HEAD: give --branch or --session")
+                    })?),
+                };
+            for (name, value) in [("branch", &branch), ("session", &session)] {
+                if let Some(value) = value
+                    && (value.is_empty()
+                        || value.len() > 255
+                        || value.chars().any(char::is_control))
+                {
+                    anyhow::bail!("--{name} must be 1 to 255 printable characters");
+                }
+            }
+            store.record_event(
+                &kind,
+                &repo.common_git_dir,
+                branch.as_deref(),
+                session.as_deref(),
+                &payload,
+            )?;
+            serde_json::json!({ "recorded": kind, "branch": branch, "session": session })
+        }
+        MetricsAction::Evidence { path, branch } => {
+            let root = grovekeeper::git::root(&path)?;
+            let key = grovekeeper::git::common_dir(&root)?
+                .to_string_lossy()
+                .into_owned();
+            metrics::workitems::refresh(&mut store, &key, grovekeeper::config::load()?.metrics_gh)?;
+            print!("{}", metrics::workitems::evidence(&store, &key, &branch)?);
+            return Ok(());
         }
         MetricsAction::Summary {
             repo,

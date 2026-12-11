@@ -155,7 +155,65 @@ const SCHEMA: &str = "
         PRIMARY KEY (snapshot_id, path)
     );
     CREATE INDEX setup_files_by_repo ON setup_files (repo_key);
+    CREATE TABLE work_items (
+        repo_key TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        state TEXT NOT NULL,
+        merge_commit TEXT,
+        reverted INTEGER NOT NULL,
+        pr_number INTEGER,
+        handoff INTEGER,
+        merged_at INTEGER,
+        checks_latest TEXT,
+        review_findings INTEGER,
+        rework_commits INTEGER,
+        rework_sessions INTEGER,
+        refreshed INTEGER NOT NULL,
+        PRIMARY KEY (repo_key, branch)
+    );
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY,
+        at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        repo_key TEXT NOT NULL,
+        branch TEXT,
+        session_id TEXT,
+        payload TEXT NOT NULL
+    );
+    CREATE INDEX events_by_repo ON events (repo_key, kind);
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+/// A branch with sessions: what Git and, when available, GitHub say about it.
+/// The pull request fields are `None` without PR data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WorkItem {
+    pub repo_key: String,
+    pub branch: String,
+    /// `merged`, `open` or `gone`.
+    pub state: String,
+    pub merge_commit: Option<String>,
+    pub reverted: bool,
+    pub pr_number: Option<u64>,
+    /// Unix seconds: when the pull request was created.
+    pub handoff: Option<i64>,
+    pub merged_at: Option<i64>,
+    /// The pull request's check rollup now, not at hand-off.
+    pub checks_latest: Option<String>,
+    pub review_findings: Option<u64>,
+    pub rework_commits: Option<u64>,
+    pub rework_sessions: Option<u64>,
+    pub refreshed: i64,
+}
+
+/// A recorded event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub id: i64,
+    pub kind: String,
+    pub branch: Option<String>,
+    pub session_id: Option<String>,
+    pub payload: serde_json::Value,
+}
 
 fn version(conn: &Connection) -> Result<i32> {
     let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -359,15 +417,21 @@ impl Store {
 
     /// Delete every row of a session (all repositories). Returns the rows deleted.
     pub fn delete_session(&self, harness: &str, id: &str) -> Result<usize> {
+        self.conn
+            .execute("DELETE FROM events WHERE session_id = ?1", [id])?;
         self.delete_where("s.harness = ?1 AND s.id = ?2", &[&harness, &id])
     }
 
     /// Delete everything recorded for one repository: its sessions and its rows
-    /// in setup snapshots (harness-level setup files stay). Later tasks add its
-    /// work items and events here.
+    /// in setup snapshots (harness-level setup files stay), its
+    /// work items and its events.
     pub fn delete_repo(&self, repo_key: &str) -> Result<usize> {
-        self.conn
-            .execute("DELETE FROM setup_files WHERE repo_key = ?1", [repo_key])?;
+        for table in ["setup_files", "work_items", "events"] {
+            self.conn.execute(
+                &format!("DELETE FROM {table} WHERE repo_key = ?1"),
+                [repo_key],
+            )?;
+        }
         self.delete_where("s.repo_key = ?1", &[&repo_key])
     }
 
@@ -375,7 +439,9 @@ impl Store {
     pub fn repo_keys(&self) -> Result<Vec<String>> {
         let mut statement = self.conn.prepare(
             "SELECT repo_key FROM sessions UNION
-                 SELECT repo_key FROM setup_files WHERE repo_key IS NOT NULL
+                 SELECT repo_key FROM setup_files WHERE repo_key IS NOT NULL UNION
+                 SELECT repo_key FROM work_items UNION
+                 SELECT repo_key FROM events
                  ORDER BY repo_key",
         )?;
         let keys = statement
@@ -456,6 +522,102 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Replace the repository's work items.
+    pub fn replace_work_items(&self, repo_key: &str, items: &[WorkItem]) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM work_items WHERE repo_key = ?1", [repo_key])?;
+        for item in items {
+            self.conn.execute(
+                "INSERT INTO work_items VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    item.repo_key,
+                    item.branch,
+                    item.state,
+                    item.merge_commit,
+                    item.reverted,
+                    item.pr_number.map(|n| n as i64),
+                    item.handoff,
+                    item.merged_at,
+                    item.checks_latest,
+                    item.review_findings.map(|n| n as i64),
+                    item.rework_commits.map(|n| n as i64),
+                    item.rework_sessions.map(|n| n as i64),
+                    item.refreshed,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn work_items(&self) -> Result<Vec<WorkItem>> {
+        let mut statement = self.conn.prepare(
+            "SELECT repo_key, branch, state, merge_commit, reverted, pr_number, handoff,
+                    merged_at, checks_latest, review_findings, rework_commits, rework_sessions,
+                    refreshed
+             FROM work_items ORDER BY repo_key, branch",
+        )?;
+        let count = |row: &rusqlite::Row, i| -> rusqlite::Result<Option<u64>> {
+            Ok(row.get::<_, Option<i64>>(i)?.map(|n| n as u64))
+        };
+        let rows = statement.query_map([], |row| {
+            Ok(WorkItem {
+                repo_key: row.get(0)?,
+                branch: row.get(1)?,
+                state: row.get(2)?,
+                merge_commit: row.get(3)?,
+                reverted: row.get(4)?,
+                pr_number: count(row, 5)?,
+                handoff: row.get(6)?,
+                merged_at: row.get(7)?,
+                checks_latest: row.get(8)?,
+                review_findings: count(row, 9)?,
+                rework_commits: count(row, 10)?,
+                rework_sessions: count(row, 11)?,
+                refreshed: row.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Store an event whose payload the caller has validated.
+    pub fn insert_event(
+        &self,
+        at: i64,
+        kind: &str,
+        repo_key: &str,
+        branch: Option<&str>,
+        session_id: Option<&str>,
+        payload: &serde_json::Value,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO events (at, kind, repo_key, branch, session_id, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![at, kind, repo_key, branch, session_id, payload.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The repository's events of `kind`, oldest first.
+    pub fn events(&self, repo_key: &str, kind: &str) -> Result<Vec<Event>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, kind, branch, session_id, payload FROM events
+             WHERE repo_key = ?1 AND kind = ?2 ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map(params![repo_key, kind], |row| {
+                let payload: String = row.get(4)?;
+                Ok(Event {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    branch: row.get(2)?,
+                    session_id: row.get(3)?,
+                    payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {

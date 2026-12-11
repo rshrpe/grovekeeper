@@ -12,8 +12,10 @@ pub mod claude;
 pub mod codex;
 pub mod omp;
 pub mod optout;
+pub mod report;
 pub mod setup;
 pub mod store;
+pub mod workitems;
 
 use crate::policy::{self, Mode};
 use crate::{config, git, harness, registry, state};
