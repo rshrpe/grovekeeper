@@ -1,0 +1,10 @@
+{"type":"session","version":3,"id":"5e5510a1-0000-4000-8000-00000000f006","timestamp":"2026-01-05T10:00:00.000Z","cwd":"/work/alpha"}
+{"type":"thinking_level_change","id":"e1","parentId":null,"timestamp":"2026-01-05T10:00:01.000Z","thinkingLevel":"high"}
+{"type":"message","id":"u1","parentId":null,"timestamp":"2026-01-05T10:00:02.000Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}
+{"type":"message","id":"a1","parentId":null,"timestamp":"2026-01-05T10:00:10.000Z","message":{"role":"assistant","model":"model-omp","usage":{"input":10,"output":20,"cacheRead":100,"cacheWrite":5,"totalTokens":135},"content":[{"type":"toolCall","id":"t1","name":"bash","arguments":{"command":"make check | tail -5","cwd":"/work/alpha"}}]}}
+{"type":"message","id":"r1","parentId":null,"timestamp":"2026-01-05T10:00:20.000Z","message":{"role":"toolResult","toolCallId":"t1","toolName":"bash","isError":true,"content":[{"type":"text","text":"boom"}]}}
+{"type":"model_usage","id":"mu1","timestamp":"2026-01-05T10:00:30.000Z","usage":{"input":999,"output":999}}
+{"type":"message","id":"a2","parentId":null,"timestamp":"2026-01-05T10:00:40.000Z","message":{"role":"assistant","model":"model-omp","usage":{"input":4,"output":6,"cacheRead":200,"cacheWrite":0,"totalTokens":210},"content":[{"type":"toolCall","id":"t2","name":"write","arguments":{"path":"/work/alpha/src/lib.rs","content":"x"}},{"type":"toolCall","id":"t3","name":"edit","arguments":{"input":"*** Update File\n\u00a7/work/alpha/README.md\n@@ x"}}]}}
+{"type":"message","id":"a2","parentId":null,"timestamp":"2026-01-05T10:00:40.000Z","message":{"role":"assistant","model":"model-omp","usage":{"input":4,"output":6,"cacheRead":200,"cacheWrite":0,"totalTokens":210},"content":[{"type":"toolCall","id":"t2","name":"write","arguments":{"path":"/work/alpha/src/lib.rs","content":"x"}},{"type":"toolCall","id":"t3","name":"edit","arguments":{"input":"*** Update File\n\u00a7/work/alpha/README.md\n@@ x"}}]}}
+{"type":"mystery","id":"x1"}
+{"type":"message","id":"a3","timestamp":"2026-01-05T10:00:50.000Z","message":{"role":"assist

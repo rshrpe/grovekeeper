@@ -821,9 +821,8 @@ pub fn dispatch(state: &Path, hook: &str, args: &[OsString], started: Instant) -
         // code; its message is suppressed too.
         let noisy = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            graph_event(&root, started)
-        }));
+        let _ =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| graph_event(&root, started)));
         std::panic::set_hook(noisy);
     }
     if !is_executable(&original) {

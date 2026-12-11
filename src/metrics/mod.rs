@@ -9,6 +9,8 @@
 
 pub mod checks;
 pub mod claude;
+pub mod codex;
+pub mod omp;
 pub mod optout;
 pub mod setup;
 pub mod store;
@@ -17,7 +19,7 @@ use crate::policy::{self, Mode};
 use crate::{config, git, harness, registry, state};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use store::{Hash, Seen, Session, Store};
@@ -85,14 +87,277 @@ pub struct Parser {
 }
 
 pub fn parsers() -> Vec<Parser> {
-    vec![Parser {
-        harness: claude::HARNESS,
-        version: claude::PARSER_VERSION,
-        discover: claude::discover,
-        session_files: claude::session_files,
-        recognises: claude::recognises,
-        parse: claude::parse,
-    }]
+    vec![
+        Parser {
+            harness: claude::HARNESS,
+            version: claude::PARSER_VERSION,
+            discover: claude::discover,
+            session_files: claude::session_files,
+            recognises: claude::recognises,
+            parse: claude::parse,
+        },
+        Parser {
+            harness: codex::HARNESS,
+            version: codex::PARSER_VERSION,
+            discover: codex::discover,
+            session_files: codex::session_files,
+            recognises: codex::recognises,
+            parse: codex::parse,
+        },
+        Parser {
+            harness: omp::HARNESS,
+            version: omp::PARSER_VERSION,
+            discover: omp::discover,
+            session_files: omp::session_files,
+            recognises: omp::recognises,
+            parse: omp::parse,
+        },
+    ]
+}
+
+/// A session id in its usual text form (a UUID, v4 or v7).
+pub(crate) fn is_session_id(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The id stored for a session whose records name none: a hash of `name` (the
+/// file's name), so a file name chosen by a user is never stored.
+pub(crate) fn hashed_id(name: &str) -> String {
+    format!("h{}", &blake3::hash(name.as_bytes()).to_hex()[..32])
+}
+
+pub(crate) fn timestamp(text: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|t| t.unix_timestamp())
+}
+
+/// A file extension safe to store: short, alphanumeric, lower-cased.
+pub(crate) fn extension(path: &str) -> Option<String> {
+    let ext = Path::new(path).extension()?.to_str()?;
+    (!ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| ext.to_ascii_lowercase())
+}
+
+fn most_common(counts: HashMap<String, u64>) -> Option<String> {
+    counts
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(name, _)| name)
+}
+
+pub(crate) fn is_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// Every regular file under `dir` (symlinks are not followed) with the
+/// extension `jsonl` and for which `keep` holds, sorted.
+pub(crate) fn jsonl_files(dir: &Path, keep: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(kind)
+                    if kind.is_file()
+                        && path.extension().is_some_and(|ext| ext == "jsonl")
+                        && keep(&path) =>
+                {
+                    found.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Run `each` on every non-blank line of a session file.
+pub(crate) fn for_each_line(file: &Path, harness: &str, mut each: impl FnMut(&[u8])) -> Result<()> {
+    let handle = state::open_regular(file, false)
+        .with_context(|| format!("cannot read a {harness} session file"))?;
+    for line in std::io::BufRead::split(std::io::BufReader::new(handle), b'\n') {
+        let line = line.context("cannot read a session file")?;
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            each(&line);
+        }
+    }
+    Ok(())
+}
+
+/// Whether one of the first lines of `file` is a JSON object for which `test` holds.
+pub(crate) fn first_lines_match(
+    file: &Path,
+    test: impl Fn(&serde_json::Map<String, serde_json::Value>) -> bool,
+) -> bool {
+    let Ok(handle) = state::open_regular(file, false) else {
+        return false;
+    };
+    std::io::BufRead::split(std::io::BufReader::new(handle), b'\n')
+        .take(5)
+        .map_while(Result::ok)
+        .any(|line| {
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&line)
+                .is_ok_and(|object| test(&object))
+        })
+}
+
+/// A list of blocks that reads a plain string or `null` as empty
+/// (`message.content` is a list of blocks or a string).
+pub(crate) struct Blocks<T>(pub Vec<T>);
+
+impl<T> Default for Blocks<T> {
+    fn default() -> Self {
+        Blocks(Vec::new())
+    }
+}
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Blocks<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Blocks<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or a list of content blocks")
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Blocks<T>, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_unit<E>(self) -> Result<Blocks<T>, E> {
+                Ok(Blocks::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Blocks<T>, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element()? {
+                    blocks.push(block);
+                }
+                Ok(Blocks(blocks))
+            }
+        }
+        d.deserialize_any(Visitor(std::marker::PhantomData))
+    }
+}
+
+/// A session part being built, with the votes for its model and effort.
+#[derive(Default)]
+pub(crate) struct Tally {
+    pub part: SessionPart,
+    models: HashMap<String, u64>,
+    efforts: HashMap<String, u64>,
+}
+
+impl Tally {
+    pub fn touch(&mut self, time: Option<i64>) {
+        if let Some(time) = time {
+            self.part.started = self.part.started.min(time);
+            self.part.ended = self.part.ended.max(time);
+        }
+    }
+    pub fn vote_model(&mut self, model: String) {
+        *self.models.entry(model).or_default() += 1;
+    }
+    pub fn vote_effort(&mut self, effort: String) {
+        *self.efforts.entry(effort).or_default() += 1;
+    }
+}
+
+/// The parts of one session, one per working directory, in order of first use.
+pub(crate) struct Tallies {
+    harness: &'static str,
+    list: Vec<Tally>,
+    by_cwd: HashMap<String, usize>,
+    /// Tool call id -> (part, call index), for failures reported later.
+    calls: HashMap<String, (usize, usize)>,
+    failed: HashSet<String>,
+}
+
+impl Tallies {
+    pub fn new(harness: &'static str) -> Self {
+        Tallies {
+            harness,
+            list: Vec::new(),
+            by_cwd: HashMap::new(),
+            calls: HashMap::new(),
+            failed: HashSet::new(),
+        }
+    }
+
+    /// Whether a call with this id was already added.
+    pub fn has_call(&self, id: &str) -> bool {
+        self.calls.contains_key(id)
+    }
+
+    /// Add a tool call to part `index`, remembered under `id` when given.
+    pub fn add_call(&mut self, index: usize, call: ToolCall, id: Option<String>) {
+        let calls = &mut self.list[index].part.tool_calls;
+        if let Some(id) = id {
+            self.calls.insert(id, (index, calls.len()));
+        }
+        calls.push(call);
+    }
+
+    /// The call with this id failed (its result may come before or after it).
+    pub fn mark_failed(&mut self, id: String) {
+        self.failed.insert(id);
+    }
+
+    /// The index of the part for `cwd`, made on first use.
+    pub fn index(&mut self, cwd: &str) -> usize {
+        *self.by_cwd.entry(cwd.to_string()).or_insert_with(|| {
+            self.list.push(Tally {
+                part: SessionPart {
+                    harness: self.harness,
+                    cwd: PathBuf::from(cwd),
+                    started: i64::MAX,
+                    ended: i64::MIN,
+                    ..SessionPart::default()
+                },
+                ..Tally::default()
+            });
+            self.list.len() - 1
+        })
+    }
+
+    pub fn get(&mut self, index: usize) -> &mut Tally {
+        &mut self.list[index]
+    }
+
+    pub fn get_by_cwd(&mut self, cwd: &str) -> &mut Tally {
+        let index = self.index(cwd);
+        self.get(index)
+    }
+
+    /// The finished parts, each carrying the session `id` and opt-out.
+    pub fn finish(mut self, id: &str, opted_out: bool) -> Vec<SessionPart> {
+        for failed in &self.failed {
+            if let Some(&(part, call)) = self.calls.get(failed) {
+                self.list[part].part.tool_calls[call].failed = true;
+            }
+        }
+        self.list
+            .into_iter()
+            .map(|mut tally| {
+                tally.part.id = id.to_string();
+                tally.part.model = most_common(tally.models);
+                tally.part.effort = most_common(tally.efforts);
+                tally.part.opted_out = opted_out;
+                if tally.part.started > tally.part.ended {
+                    (tally.part.started, tally.part.ended) = (0, 0);
+                }
+                tally.part
+            })
+            .collect()
+    }
 }
 
 pub fn hash_path(path: &Path) -> Hash {

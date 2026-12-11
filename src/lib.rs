@@ -1,8 +1,8 @@
 pub mod config;
 pub mod enable;
-pub mod harness;
 pub mod git;
 pub mod graph;
+pub mod harness;
 pub mod hooks;
 pub mod memory;
 pub mod metrics;

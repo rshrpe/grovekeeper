@@ -1,0 +1,2 @@
+{"type":"session","version":3,"id":"5e5510a1-0000-4000-8000-00000000f007","timestamp":"2026-01-05T10:00:00.000Z","cwd":"/work/alpha"}
+{"type":"message","id":"s1","parentId":null,"timestamp":"2026-01-05T10:00:15.000Z","message":{"role":"assistant","model":"model-omp","usage":{"input":3,"output":7,"cacheRead":50,"cacheWrite":0,"totalTokens":60},"content":[]}}

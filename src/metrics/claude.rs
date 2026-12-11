@@ -22,11 +22,13 @@
 //! any other type, and any line that is not a JSON object with a `type`, is
 //! counted in `lines_skipped`.
 
-use super::{ParseResult, SessionFiles, SessionPart, ToolCall};
-use anyhow::{Context, Result};
+use super::{
+    Blocks, ParseResult, SessionFiles, Tallies, ToolCall, extension, first_lines_match,
+    for_each_line, hashed_id, is_file, is_session_id, timestamp,
+};
+use anyhow::Result;
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const HARNESS: &str = "claude";
@@ -93,7 +95,7 @@ struct Message {
     model: Option<String>,
     usage: Option<Usage>,
     #[serde(default)]
-    content: Blocks,
+    content: Blocks<Block>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -121,39 +123,6 @@ struct Input {
     file_path: Option<String>,
     notebook_path: Option<String>,
     mode: Option<String>,
-}
-
-/// `message.content`: a list of blocks, or a plain string (read as no blocks).
-#[derive(Default)]
-struct Blocks(Vec<Block>);
-
-impl<'de> Deserialize<'de> for Blocks {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Blocks;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a string or a list of content blocks")
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Blocks, E> {
-                Ok(Blocks::default())
-            }
-            fn visit_unit<E>(self) -> Result<Blocks, E> {
-                Ok(Blocks::default())
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Blocks, A::Error> {
-                let mut blocks = Vec::new();
-                while let Some(block) = seq.next_element()? {
-                    blocks.push(block);
-                }
-                Ok(Blocks(blocks))
-            }
-        }
-        d.deserialize_any(Visitor)
-    }
 }
 
 /// The files of the session that `file` belongs to: the main transcript and
@@ -195,10 +164,6 @@ fn files_of(project: &Path, sid: &str) -> Vec<PathBuf> {
     files
 }
 
-fn is_file(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
-}
-
 /// Every session under a projects directory (`~/.claude/projects`).
 pub fn discover(root: &Path) -> Vec<SessionFiles> {
     let mut sessions = Vec::new();
@@ -238,52 +203,7 @@ pub fn discover(root: &Path) -> Vec<SessionFiles> {
 /// Whether `file` looks like a Claude Code transcript (for files given by path
 /// outside `~/.claude/projects`): one of its first lines has a `sessionId`.
 pub fn recognises(file: &Path) -> bool {
-    let Ok(handle) = crate::state::open_regular(file, false) else {
-        return false;
-    };
-    BufReader::new(handle)
-        .split(b'\n')
-        .take(5)
-        .map_while(Result::ok)
-        .any(|line| {
-            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&line)
-                .is_ok_and(|object| object.contains_key("sessionId"))
-        })
-}
-
-#[derive(Default)]
-struct Part {
-    part: SessionPart,
-    models: HashMap<String, u64>,
-    efforts: HashMap<String, u64>,
-}
-
-fn timestamp(text: &str) -> Option<i64> {
-    time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| t.unix_timestamp())
-}
-
-fn extension(path: &str) -> Option<String> {
-    let ext = Path::new(path).extension()?.to_str()?;
-    (!ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .then(|| ext.to_ascii_lowercase())
-}
-
-fn most_common(counts: HashMap<String, u64>) -> Option<String> {
-    counts
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        .map(|(name, _)| name)
-}
-
-/// A Claude Code session id: a UUID in its usual text form.
-fn is_session_id(text: &str) -> bool {
-    text.len() == 36
-        && text.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
+    first_lines_match(file, |object| object.contains_key("sessionId"))
 }
 
 /// A line the typed reading rejected (unexpected shapes) still opts its
@@ -309,27 +229,18 @@ fn opts_out(line: &[u8]) -> bool {
 /// file name chosen by a user is never stored.
 pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
     let mut session_id: Option<String> = None;
-    let mut parts: Vec<Part> = Vec::new();
-    let mut by_cwd: HashMap<String, usize> = HashMap::new();
+    let mut parts = Tallies::new(HARNESS);
     let mut messages: HashSet<String> = HashSet::new();
-    let mut tool_ids: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut failed: HashSet<String> = HashSet::new();
     let mut lines_skipped = 0;
     let mut opted_out = false;
 
     for file in files {
-        let handle = crate::state::open_regular(file, false)
-            .with_context(|| format!("cannot read a {HARNESS} session file"))?;
         let mut last_cwd: Option<String> = None;
-        for line in BufReader::new(handle).split(b'\n') {
-            let line = line.context("cannot read a session file")?;
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let Ok(record) = serde_json::from_slice::<Record>(&line) else {
+        for_each_line(file, HARNESS, |line| {
+            let Ok(record) = serde_json::from_slice::<Record>(line) else {
                 lines_skipped += 1;
-                opted_out |= opts_out(&line);
-                continue;
+                opted_out |= opts_out(line);
+                return;
             };
             if session_id.is_none()
                 && let Some(id) = record.session_id.as_deref().filter(|id| is_session_id(id))
@@ -341,37 +252,21 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                 if !KNOWN_IGNORED.contains(&kind) {
                     lines_skipped += 1;
                 }
-                continue;
+                return;
             }
             let Some(cwd) = record.cwd.clone().or_else(|| last_cwd.clone()) else {
                 lines_skipped += 1;
-                continue;
+                return;
             };
             last_cwd = Some(cwd.clone());
-            let index = *by_cwd.entry(cwd.clone()).or_insert_with(|| {
-                parts.push(Part {
-                    part: SessionPart {
-                        harness: HARNESS,
-                        cwd: PathBuf::from(&cwd),
-                        started: i64::MAX,
-                        ended: i64::MIN,
-                        ..SessionPart::default()
-                    },
-                    ..Part::default()
-                });
-                parts.len() - 1
-            });
-            let part = &mut parts[index];
+            let index = parts.index(&cwd);
             let record_time = record.timestamp.as_deref().and_then(timestamp);
-            if let Some(time) = record_time {
-                part.part.started = part.part.started.min(time);
-                part.part.ended = part.part.ended.max(time);
-            }
+            parts.get(index).touch(record_time);
             if let Some(branch) = record.git_branch.filter(|b| !b.is_empty()) {
-                part.part.branch = Some(branch);
+                parts.get(index).part.branch = Some(branch);
             }
             let Some(message) = record.message else {
-                continue;
+                return;
             };
             if kind == "user" {
                 for block in message.content.0 {
@@ -379,25 +274,25 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                         && block.is_error == Some(true)
                         && let Some(id) = block.tool_use_id
                     {
-                        failed.insert(id);
+                        parts.mark_failed(id);
                     }
                 }
-                continue;
+                return;
             }
             if let Some(message_id) = &message.id
                 && messages.insert(message_id.clone())
             {
                 let usage = message.usage.unwrap_or_default();
-                part.part.turns += 1;
-                part.part.tokens_in += usage.input_tokens.unwrap_or(0);
-                part.part.tokens_out += usage.output_tokens.unwrap_or(0);
-                part.part.tokens_cache += usage.cache_read_input_tokens.unwrap_or(0)
+                parts.get(index).part.turns += 1;
+                parts.get(index).part.tokens_in += usage.input_tokens.unwrap_or(0);
+                parts.get(index).part.tokens_out += usage.output_tokens.unwrap_or(0);
+                parts.get(index).part.tokens_cache += usage.cache_read_input_tokens.unwrap_or(0)
                     + usage.cache_creation_input_tokens.unwrap_or(0);
                 if let Some(model) = message.model.filter(|m| !m.starts_with('<')) {
-                    *part.models.entry(model).or_default() += 1;
+                    parts.get(index).vote_model(model);
                 }
                 if let Some(effort) = record.effort {
-                    *part.efforts.entry(effort).or_default() += 1;
+                    parts.get(index).vote_effort(effort);
                 }
             }
             for block in message.content.0 {
@@ -406,7 +301,7 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                 }
                 let Some(tool) = block.name else { continue };
                 if let Some(tool_id) = &block.id
-                    && tool_ids.contains_key(tool_id)
+                    && parts.has_call(tool_id)
                 {
                     continue;
                 }
@@ -422,7 +317,7 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                         .and_then(|i| i.file_path.as_deref().or(i.notebook_path.as_deref()))
                         .and_then(extension)
                 {
-                    part.part.edited_exts.insert(ext);
+                    parts.get(index).part.edited_exts.insert(ext);
                 }
                 let command = if tool == "Bash" {
                     input.and_then(|i| i.command)
@@ -430,42 +325,21 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                     None
                 };
                 let piped = command.as_deref().is_some_and(super::checks::is_piped);
-                if let Some(tool_id) = block.id {
-                    tool_ids.insert(tool_id, (index, part.part.tool_calls.len()));
-                }
-                part.part.tool_calls.push(ToolCall {
+                let call = ToolCall {
                     tool,
                     command,
                     failed: false,
                     piped,
                     at: record_time.unwrap_or(0),
-                });
+                };
+                parts.add_call(index, call, block.id);
             }
-        }
+        })?;
     }
-    for id in failed {
-        if let Some(&(part, call)) = tool_ids.get(&id) {
-            parts[part].part.tool_calls[call].failed = true;
-        }
-    }
-    let id =
-        session_id.unwrap_or_else(|| format!("h{}", &blake3::hash(name.as_bytes()).to_hex()[..32]));
-    let parts = parts
-        .into_iter()
-        .map(|mut part| {
-            part.part.id = id.clone();
-            part.part.model = most_common(part.models);
-            part.part.effort = most_common(part.efforts);
-            part.part.opted_out = opted_out;
-            if part.part.started > part.part.ended {
-                (part.part.started, part.part.ended) = (0, 0);
-            }
-            part.part
-        })
-        .collect();
+    let id = session_id.unwrap_or_else(|| hashed_id(name));
     Ok(ParseResult {
+        parts: parts.finish(&id, opted_out),
         id,
-        parts,
         lines_skipped,
     })
 }

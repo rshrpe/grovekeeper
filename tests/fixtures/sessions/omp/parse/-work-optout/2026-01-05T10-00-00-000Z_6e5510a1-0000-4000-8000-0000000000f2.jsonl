@@ -1,0 +1,3 @@
+{"type":"session","version":3,"id":"6e5510a1-0000-4000-8000-0000000000f2","timestamp":"2026-01-05T10:00:00.000Z","cwd":"/work/alpha"}
+{"type":"message","id":"a0","parentId":null,"timestamp":"2026-01-05T10:00:05.000Z","message":{"role":"assistant","model":"model-omp","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2},"content":[]}}
+{"type":"message","id":"a1","parentId":null,"timestamp":"2026-01-05T10:00:10.000Z","message":{"role":"assistant","model":"model-omp","usage":"unexpected shape","content":[{"type":"toolCall","id":"k1","name":"mcp__graphify_knowledge_session","arguments":{"mode":"off"}}]}}
