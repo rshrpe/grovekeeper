@@ -234,12 +234,36 @@ fn add_unique(list: &mut Vec<Hash>, items: impl IntoIterator<Item = Hash>) {
     }
 }
 
+/// Whether `error` is SQLite reporting a database another process holds.
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _))
+                if matches!(
+                    failure.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
+    })
+}
+
 impl Store {
     pub fn open() -> Result<Store> {
         Store::open_at(&path()?)
     }
 
+    /// For hooks: waits at most `busy` for another process; a busy database is
+    /// an error `is_busy` recognises.
+    pub fn open_within(busy: Duration) -> Result<Store> {
+        Store::open_with(&path()?, busy)
+    }
+
     pub fn open_at(path: &Path) -> Result<Store> {
+        Store::open_with(path, Duration::from_secs(5))
+    }
+
+    fn open_with(path: &Path, busy: Duration) -> Result<Store> {
         // Create the file `0600` (no symlink followed) before SQLite opens it;
         // SQLite gives its journal the database file's permissions.
         drop(
@@ -248,7 +272,7 @@ impl Store {
         );
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open the metrics database {}", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(busy)?;
         // Deleted rows (opt-outs, forget) are overwritten, not left in free pages.
         conn.pragma_update(None, "secure_delete", "ON")?;
         let mut store = Store { conn };

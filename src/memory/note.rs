@@ -435,6 +435,18 @@ pub fn open_dir(
     create: bool,
     writing: bool,
 ) -> std::io::Result<Option<Dir>> {
+    open_dir_within(vault, sub, create, writing, None)
+}
+
+/// `open_dir`, but with `wait` the lock is only tried for that long: a busy
+/// directory is an error of kind `WouldBlock`.
+pub fn open_dir_within(
+    vault: &Path,
+    sub: &Path,
+    create: bool,
+    writing: bool,
+    wait: Option<std::time::Duration>,
+) -> std::io::Result<Option<Dir>> {
     let root = match vault.canonicalize() {
         Ok(root) => root,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => return Ok(None),
@@ -483,10 +495,31 @@ pub fn open_dir(
     {
         return Err(not_a_directory(&current));
     }
-    if writing {
-        file.lock()?;
-    } else {
-        file.lock_shared()?;
+    match wait {
+        None if writing => file.lock()?,
+        None => file.lock_shared()?,
+        Some(wait) => {
+            let deadline = std::time::Instant::now() + wait;
+            loop {
+                let tried = if writing {
+                    file.try_lock()
+                } else {
+                    file.try_lock_shared()
+                };
+                match tried {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        return Err(std::io::ErrorKind::WouldBlock.into());
+                    }
+                    Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                }
+            }
+        }
     }
     Ok(Some(Dir {
         path: current,

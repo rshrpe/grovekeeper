@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Repo {
@@ -68,17 +69,36 @@ pub fn load() -> Result<Registry> {
 /// Apply `change` under an exclusive lock and write the result atomically.
 /// The file is only rewritten when `change` altered the registry.
 pub fn update<T>(change: impl FnOnce(&mut Registry) -> T) -> Result<T> {
+    Ok(update_within(None, change)?.expect("waits for the lock"))
+}
+
+/// Like `update`, but gives up (`None`) when the lock is still held after `wait`.
+pub fn update_within<T>(
+    wait: Option<Duration>,
+    change: impl FnOnce(&mut Registry) -> T,
+) -> Result<Option<T>> {
     let path = file()?;
     let lock = state::open_regular(&path.with_file_name("repos.lock"), true)
         .context("cannot open the registry lock")?;
-    lock.lock().context("cannot lock the registry")?;
+    match wait {
+        None => lock.lock().context("cannot lock the registry")?,
+        Some(wait) => {
+            let deadline = Instant::now() + wait;
+            while lock.try_lock().is_err() {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     let before = read(&path)?;
     let mut after = before.clone();
     let result = change(&mut after);
     if after != before {
         state::write_atomic(&path, &serde_json::to_vec_pretty(&after)?, true)?;
     }
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// Add the worktree containing `root` to its repository's entry, if that
@@ -91,4 +111,16 @@ pub fn touch(root: &Path) -> Result<()> {
             registry.entry(&common).worktrees.insert(root);
         }
     })
+}
+
+/// `touch` for a hook: skipped (not an error) when the registry stays locked for `wait`.
+pub fn touch_within(root: &Path, wait: Duration) -> Result<()> {
+    let common = git::common_dir(root)?;
+    let root = root.to_path_buf();
+    update_within(Some(wait), |registry| {
+        if registry.find(&common).is_some() {
+            registry.entry(&common).worktrees.insert(root);
+        }
+    })?;
+    Ok(())
 }

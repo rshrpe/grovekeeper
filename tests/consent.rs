@@ -506,3 +506,44 @@ fn forget_then_enable_again_imports_the_sessions_again() {
     assert!(env.gk(&["enable", "graph", path]).status.success());
     assert_eq!(env.recorded(), [(sid.to_string(), common_of(&on))]);
 }
+
+#[test]
+fn session_start_with_session_off_writes_a_marker_and_stores_nothing() {
+    use std::io::Write;
+    let env = Env::new();
+    let on = env.repo("on").canonicalize().unwrap();
+    assert!(
+        env.gk(&["enable", "graph", on.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let sid = "7e570004-0000-4000-8000-000000000004";
+    env.session("one-cwd.jsonl", sid, &[("CWD", &on)]);
+    let payload = serde_json::json!({ "session_id": sid, "cwd": on }).to_string();
+    let mut child = env
+        .cmd(env!("CARGO_BIN_EXE_grovekeeper"))
+        .args(["session-start", "--recall"])
+        .env("GROVEKEEPER_SESSION", "off")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    let markers = env.dir.path().join("state/grovekeeper/metrics/optout");
+    let found: Vec<_> = std::fs::read_dir(markers).unwrap().collect();
+    assert_eq!(found.len(), 1);
+    // Nothing was collected, so nothing is stored; a later collect drops the session.
+    assert!(env.recorded().is_empty());
+    let report = env.gk_json(&["metrics", "collect"]);
+    assert_eq!(report["sessions_recorded"], 0);
+    assert!(env.recorded().is_empty());
+}

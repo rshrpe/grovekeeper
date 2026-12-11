@@ -126,6 +126,21 @@ enum Command {
     },
     /// Serve the graph, memory and metrics tools over stdio (MCP).
     Mcp,
+    /// Harness SessionStart hook: recall accepted notes, record settled sessions. Always exits 0.
+    #[command(hide = true)]
+    SessionStart {
+        #[arg(long, default_value = "claude", value_parser = clap::builder::PossibleValuesParser::new(grovekeeper::harness::NAMES))]
+        harness: String,
+        /// Print accepted memory titles (memory mode only).
+        #[arg(long)]
+        recall: bool,
+    },
+    /// Claude Code SessionEnd hook: record the transcript that just finished. Always exits 0.
+    #[command(hide = true)]
+    SessionEnd,
+    /// Harness PreToolUse hook: maybe suggest the graph tools. Always exits 0.
+    #[command(hide = true)]
+    Nudge,
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -361,6 +376,18 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
         }
         Command::Metrics { action } => metrics(action)?,
         Command::Mcp => grovekeeper::mcp::run()?,
+        Command::SessionStart { harness, recall } => {
+            hook(|| grovekeeper::harness::session_start(&harness, recall));
+        }
+        Command::SessionEnd => hook(grovekeeper::harness::session_end),
+        Command::Nudge => hook(|| {
+            let text = grovekeeper::harness::read_payload()
+                .map(|payload| grovekeeper::harness::nudge::respond(&payload))
+                .unwrap_or_default();
+            if !text.is_empty() {
+                println!("{text}");
+            }
+        }),
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
@@ -460,6 +487,11 @@ fn tool(name: &str, args: ToolArgs) -> anyhow::Result<()> {
     let answer = grovekeeper::graph::query::run(name, &args.path, value, session, args.once)?;
     println!("{}", serde_json::to_string_pretty(&answer)?);
     Ok(())
+}
+
+/// Run a harness hook: whatever happens, the harness sees success.
+fn hook(run: impl FnOnce() + std::panic::UnwindSafe) {
+    let _ = std::panic::catch_unwind(run);
 }
 
 fn path_or_cwd(path: Option<PathBuf>) -> PathBuf {

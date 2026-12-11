@@ -368,8 +368,10 @@ pub fn hash_path(path: &Path) -> Hash {
 
 #[derive(Default)]
 pub struct CollectOpts {
-    /// Stop starting new sessions after this long; files over 20 MiB are left.
-    pub budget: Option<Duration>,
+    /// A hook's absolute deadline, taken at its entry: discovery, reading and
+    /// the steps after it stop here (what is left waits for the next run), and
+    /// files over 20 MiB are left. A run with a deadline takes no setup snapshot.
+    pub deadline: Option<Instant>,
     /// Leave sessions with a file modified this recently.
     pub skip_recent: Option<Duration>,
     /// Only these files (and the other files of their sessions).
@@ -520,6 +522,10 @@ impl Resolver<'_> {
     }
 }
 
+fn past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 fn stat(path: &Path) -> Option<(u64, i64)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
@@ -540,6 +546,7 @@ fn now_ns() -> i64 {
 fn sessions<'a>(
     parsers: &'a [Parser],
     paths: Option<&[PathBuf]>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<(&'a Parser, String, Vec<PathBuf>)>> {
     let harnesses = harness::all()?;
     let roots_of = |name: &str| -> Vec<PathBuf> {
@@ -555,6 +562,9 @@ fn sessions<'a>(
         None => {
             for parser in parsers {
                 for root in roots_of(parser.harness) {
+                    if past(deadline) {
+                        return Ok(found);
+                    }
                     for (id, files) in (parser.discover)(&root) {
                         found.push((parser, id, files));
                     }
@@ -606,15 +616,20 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
     let (markers, markers_unreadable) = optout::load()?;
     report.markers_unreadable = markers_unreadable;
     let registry = registry::load()?;
-    report.setup_files_skipped = setup::snapshot(store, &registry.repos)?.1;
+    if opts.deadline.is_none() {
+        report.setup_files_skipped = setup::snapshot(store, &registry.repos)?.1;
+    }
     let recent_ns = opts
         .skip_recent
         .map(|d| now_ns().saturating_sub(d.as_nanos() as i64));
 
     let mut jobs = Vec::new();
-    for (parser, name, paths) in sessions(&parsers, opts.paths.as_deref())? {
+    'discover: for (parser, name, paths) in sessions(&parsers, opts.paths.as_deref(), opts.deadline)? {
         let mut files = Vec::new();
         for path in paths {
+            if past(opts.deadline) {
+                break 'discover;
+            }
             let Some((size, mtime_ns)) = stat(&path) else {
                 continue;
             };
@@ -654,7 +669,6 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
     jobs.sort_by_key(|job| job.newest);
 
     let total: usize = jobs.iter().map(|job| job.files.len()).sum();
-    let started = Instant::now();
     let mut resolver = Resolver {
         registry: &registry,
         roots: HashMap::new(),
@@ -663,14 +677,11 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
     let mut done = 0;
     let mut next_progress = PROGRESS_EVERY;
     for (index, job) in jobs.iter().enumerate() {
-        if opts
-            .budget
-            .is_some_and(|budget| started.elapsed() >= budget)
-        {
+        if past(opts.deadline) {
             report.pending += jobs[index..].iter().map(|j| j.files.len()).sum::<usize>();
             break;
         }
-        if opts.budget.is_some() && job.files.iter().map(|f| f.size).sum::<u64>() > LARGE_FILE {
+        if opts.deadline.is_some() && job.files.iter().map(|f| f.size).sum::<u64>() > LARGE_FILE {
             report.pending += job.files.len();
             continue;
         }
@@ -692,6 +703,10 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
         }
     }
 
+    if past(opts.deadline) {
+        // The steps below wait for the next run.
+        return Ok(report);
+    }
     store.assign_setup_snapshots()?;
     // Markers written after a session was recorded delete it now.
     let sessions = store.sessions()?;

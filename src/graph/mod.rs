@@ -324,8 +324,18 @@ pub fn compare(root: &Path, stored: &Stored) -> Result<Status> {
 
 /// Freshness of the stored graph of the worktree at `root`.
 pub fn status(root: &Path) -> Result<Status> {
+    status_with(root, true)
+}
+
+/// `status` that never rewrites the stored index (for hooks).
+pub fn status_readonly(root: &Path) -> Result<Status> {
+    status_with(root, false)
+}
+
+fn status_with(root: &Path, refresh: bool) -> Result<Status> {
     store::check_untracked(root)?;
     match store::load(root) {
+        Some(stored) if !refresh => Ok(inspect(root, &stored, None)?.expect("no deadline").status),
         Some(stored) => compare(root, &stored),
         None => Ok(Status {
             state: State::Missing,

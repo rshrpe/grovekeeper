@@ -60,3 +60,204 @@ pub fn all() -> Result<Vec<Harness>> {
         },
     ])
 }
+
+pub mod nudge;
+pub mod recall;
+
+use crate::metrics::{self, CollectOpts, optout, store::Store};
+use crate::policy::SessionMode;
+use crate::{config, git, registry};
+use serde_json::Value;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// What a hook may spend on metrics, from its entry.
+const METRICS_BUDGET: Duration = Duration::from_millis(500);
+/// Session files touched more recently than this are still being written.
+const SKIP_RECENT: Duration = Duration::from_secs(5 * 60);
+/// How long a hook waits for a lock held by another process before skipping its work.
+pub const LOCK_WAIT: Duration = Duration::from_millis(50);
+const STORE_BUSY: Duration = Duration::from_millis(100);
+const PAYLOAD_WAIT: Duration = Duration::from_secs(1);
+const PAYLOAD_LIMIT: usize = 1 << 20;
+
+/// The hook payload on stdin: read until one JSON value is complete (the pipe
+/// may stay open), give up after `PAYLOAD_WAIT`. Anything else is `None`.
+pub fn read_payload() -> Option<Value> {
+    let deadline = Instant::now() + PAYLOAD_WAIT;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        if !data.is_empty() {
+            match serde_json::Deserializer::from_slice(&data)
+                .into_iter::<Value>()
+                .next()
+            {
+                Some(Ok(value)) => return Some(value),
+                // Incomplete so far: wait for more. Any other error is final.
+                Some(Err(error)) if !error.is_eof() => return None,
+                _ => {}
+            }
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let mut poll = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for the duration of the call.
+        let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis().min(1000) as i32) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if ready == 0 {
+            continue;
+        }
+        // SAFETY: `chunk` is a valid writable buffer of the given length.
+        let read = unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if read <= 0 || data.len() + read as usize > PAYLOAD_LIMIT {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..read as usize]);
+    }
+}
+
+fn text<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// The agent's working directory: Antigravity documents `cwd` as the agent's
+/// directory (not the hook process's) and adds `workspacePaths`.
+pub fn payload_cwd(payload: &Value) -> Option<PathBuf> {
+    text(payload, "cwd")
+        .or_else(|| {
+            payload
+                .get("workspacePaths")?
+                .as_array()?
+                .iter()
+                .find_map(|p| p.as_str().filter(|s| !s.is_empty()))
+        })
+        .map(PathBuf::from)
+}
+
+fn session_off() -> bool {
+    // An invalid value is treated as off: record and recall nothing.
+    SessionMode::from_environment().map_or(true, |mode| mode == SessionMode::Off)
+}
+
+/// Opt the session out: by id, else for this worktree from now.
+fn opt_out(payload: &Value, cwd: &Path) -> anyhow::Result<()> {
+    match text(payload, "session_id") {
+        Some(id) => optout::write_session(id),
+        None => optout::Interval::start(&git::root(cwd)?).map(|_| ()),
+    }
+}
+
+/// Collect within the hook's deadline. Quietly nothing when the database is
+/// busy (the next run picks the work up).
+fn collect(mut opts: CollectOpts, entered: Instant) -> anyhow::Result<()> {
+    opts.deadline = Some(entered + METRICS_BUDGET);
+    let mut store = match Store::open_within(STORE_BUSY) {
+        Ok(store) => store,
+        Err(error) if metrics::store::is_busy(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match metrics::collect(&mut store, opts) {
+        Ok(report) => metrics::warn_unreadable_markers(&report),
+        Err(error) if metrics::store::is_busy(&error) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+/// `session-start`: print the harness's response (recall, or its empty one),
+/// then record sessions that settled. Never fails.
+pub fn session_start(harness: &str, with_recall: bool) {
+    let entered = Instant::now();
+    let payload = read_payload().unwrap_or(Value::Null);
+    let cwd = payload_cwd(&payload)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
+    let off = session_off();
+    let mut recalled = String::new();
+    if off {
+        if let Err(error) = opt_out(&payload, &cwd) {
+            eprintln!("grovekeeper: cannot record the opt-out: {error:#}");
+        }
+    } else if with_recall {
+        recalled = recall::session_context(&cwd);
+    }
+    if harness == "antigravity" {
+        println!("{}", recall::antigravity_output(&recalled));
+    } else if !recalled.is_empty() {
+        println!("{recalled}");
+    }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    if off || !config::load().is_ok_and(|config| config.metrics_enabled) {
+        return;
+    }
+    if let Ok(root) = git::root(&cwd)
+        && let Err(error) = registry::touch_within(&root, LOCK_WAIT)
+    {
+        eprintln!("grovekeeper: {error:#}");
+    }
+    let opts = CollectOpts {
+        skip_recent: Some(SKIP_RECENT),
+        ..CollectOpts::default()
+    };
+    if let Err(error) = collect(opts, entered) {
+        eprintln!("grovekeeper: metrics collection failed: {error:#}");
+    }
+}
+
+/// The payload's transcript, when it is a regular file under Claude's own
+/// session directory (a payload must not point collection at other files).
+fn claude_transcript(payload: &Value) -> Option<PathBuf> {
+    let path = Path::new(text(payload, "transcript_path")?)
+        .canonicalize()
+        .ok()?;
+    let claude = all().ok()?.into_iter().find(|h| h.name == "claude")?;
+    let inside = claude
+        .session_roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .any(|root| path.starts_with(root));
+    (inside && std::fs::metadata(&path).ok()?.is_file()).then_some(path)
+}
+
+/// `session-end` (Claude Code): record the transcript that just finished.
+/// Prints nothing and never fails.
+pub fn session_end() {
+    let entered = Instant::now();
+    let payload = read_payload().unwrap_or(Value::Null);
+    if session_off() {
+        let cwd = payload_cwd(&payload).unwrap_or_default();
+        if let Err(error) = opt_out(&payload, &cwd) {
+            eprintln!("grovekeeper: cannot record the opt-out: {error:#}");
+        }
+        return;
+    }
+    if !config::load().is_ok_and(|config| config.metrics_enabled) {
+        return;
+    }
+    let Some(transcript) = claude_transcript(&payload) else {
+        return;
+    };
+    let opts = CollectOpts {
+        paths: Some(vec![transcript]),
+        ..CollectOpts::default()
+    };
+    if let Err(error) = collect(opts, entered) {
+        eprintln!("grovekeeper: metrics collection failed: {error:#}");
+    }
+}
