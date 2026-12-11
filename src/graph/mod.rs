@@ -15,11 +15,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::{IndexEntry, Stored};
 
 /// Version of the facts and graph formats; a mismatch means rebuild.
-pub const ENGINE_VERSION: u32 = 4;
+pub const ENGINE_VERSION: u32 = 5;
 
 /// A build gave up because the sources kept changing (queries report it as withheld).
 #[derive(Debug)]
@@ -223,7 +223,8 @@ struct Inspection {
     refreshed: Option<(i128, Vec<IndexEntry>)>,
 }
 
-fn inspect(root: &Path, stored: &Stored) -> Result<Inspection> {
+/// `None` when `deadline` passed before the check finished.
+fn inspect(root: &Path, stored: &Stored, deadline: Option<Instant>) -> Result<Option<Inspection>> {
     let started = now_ns();
     let current = files::enumerate(root)?;
     let mut known: HashMap<&str, &IndexEntry> =
@@ -232,6 +233,9 @@ fn inspect(root: &Path, stored: &Stored) -> Result<Inspection> {
     let mut index = Vec::with_capacity(current.len());
     let mut worth_rewriting = false;
     for file in &current {
+        if passed(deadline) {
+            return Ok(None);
+        }
         let Some(old) = known.remove(file.rel.as_str()) else {
             added.push(file.rel.clone());
             continue;
@@ -280,7 +284,7 @@ fn inspect(root: &Path, stored: &Stored) -> Result<Inspection> {
             removed.len()
         )
     };
-    Ok(Inspection {
+    Ok(Some(Inspection {
         status: Status {
             state: if fresh { State::Fresh } else { State::Stale },
             reason,
@@ -289,7 +293,11 @@ fn inspect(root: &Path, stored: &Stored) -> Result<Inspection> {
             removed,
         },
         refreshed: (fresh && worth_rewriting).then_some((started, index)),
-    })
+    }))
+}
+
+fn passed(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
 }
 
 /// Whether `stored` still describes the sources of the worktree at `root`.
@@ -299,7 +307,7 @@ fn inspect(root: &Path, stored: &Stored) -> Result<Inspection> {
 /// (graph unchanged) so later checks need not hash them again; that is skipped
 /// when another process holds the lock.
 pub fn compare(root: &Path, stored: &Stored) -> Result<Status> {
-    let inspection = inspect(root, stored)?;
+    let inspection = inspect(root, stored, None)?.expect("no deadline");
     if let Some((started, index)) = inspection.refreshed
         && let Ok(Some(_lock)) = store::try_lock(root)
         && let Some(mut latest) = store::load(root)
@@ -410,14 +418,31 @@ fn git_line(root: &Path, args: &[&str]) -> Option<String> {
     (output.status.success() && !text.is_empty()).then_some(text)
 }
 
-fn build_once(root: &Path, cache: &Cache, deadline: Option<Instant>) -> Result<Attempt> {
+/// Slack factor on the last recorded post-scan time (assemble, analyze, re-stat;
+/// the save is not in the record) when deciding whether those phases fit.
+const FINISH_MARGIN: f64 = 1.5;
+
+/// `budget` is the time `ensure` had at its start, `last_finish_ms` the post-scan
+/// time of the stored graph. With a deadline, the post-scan phases (which cannot
+/// be interrupted) run only if `FINISH_MARGIN` times the last recorded time
+/// remains; with no stored graph, if half of `budget` remains.
+fn build_once(
+    root: &Path,
+    cache: &Cache,
+    deadline: Option<Instant>,
+    budget: Duration,
+    last_finish_ms: Option<u64>,
+) -> Result<Attempt> {
     let build_started_ns = now_ns();
     let sources = files::enumerate(root)?;
+    if passed(deadline) {
+        return Ok(Attempt::Deadline);
+    }
     let expired = AtomicBool::new(false);
     let scanned: Vec<Result<Option<Scanned>>> = sources
         .par_iter()
         .map(|file| {
-            if expired.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+            if expired.load(Ordering::Relaxed) || passed(deadline) {
                 expired.store(true, Ordering::Relaxed);
                 return Ok(None);
             }
@@ -427,6 +452,17 @@ fn build_once(root: &Path, cache: &Cache, deadline: Option<Instant>) -> Result<A
     if expired.load(Ordering::Relaxed) {
         return Ok(Attempt::Deadline);
     }
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let needed = match last_finish_ms {
+            Some(ms) => Duration::from_millis(ms).mul_f64(FINISH_MARGIN),
+            None => budget / 2,
+        };
+        if remaining.is_zero() || remaining < needed {
+            return Ok(Attempt::Deadline);
+        }
+    }
+    let finishing = Instant::now();
     let mut inputs = Vec::with_capacity(sources.len());
     let mut index = Vec::with_capacity(sources.len());
     let (mut parsed, mut cache_hits) = (0, 0);
@@ -460,12 +496,14 @@ fn build_once(root: &Path, cache: &Cache, deadline: Option<Instant>) -> Result<A
     if moved {
         return Ok(Attempt::Changed);
     }
+    let finish_ms = finishing.elapsed().as_millis() as u64;
     let built_at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .context("cannot format the build time")?;
     Ok(Attempt::Built {
         stored: Box::new(Stored {
             engine_version: ENGINE_VERSION,
+            finish_ms,
             build_started_ns,
             built_at,
             head: git_line(root, &["rev-parse", "--verify", "-q", "HEAD"]),
@@ -506,8 +544,19 @@ pub fn ensure(root: &Path, deadline: Option<Instant>) -> Result<EnsureReport> {
         return Ok(report(stored.as_ref(), State::Stale, "deadline", started));
     };
     let previous = store::load(root);
+    let stale = |previous: &Option<Stored>| {
+        Ok(report(previous.as_ref(), State::Stale, "deadline", started))
+    };
+    if passed(deadline) {
+        return stale(&previous);
+    }
     if let Some(stored) = &previous {
-        let inspection = inspect(root, stored)?;
+        let Some(inspection) = inspect(root, stored, deadline)? else {
+            return stale(&previous);
+        };
+        if passed(deadline) {
+            return stale(&previous);
+        }
         if inspection.status.state == State::Fresh {
             if let Some((build_started_ns, index)) = inspection.refreshed {
                 let mut stored = stored.clone();
@@ -521,7 +570,14 @@ pub fn ensure(root: &Path, deadline: Option<Instant>) -> Result<EnsureReport> {
     }
     let cache = Cache::open(&crate::git::common_dir(root)?)?;
     for _ in 0..2 {
-        match build_once(root, &cache, deadline)? {
+        let budget = deadline.map_or(Duration::ZERO, |d| d.saturating_duration_since(started));
+        match build_once(
+            root,
+            &cache,
+            deadline,
+            budget,
+            previous.as_ref().map(|p| p.finish_ms),
+        )? {
             Attempt::Deadline => {
                 return Ok(report(previous.as_ref(), State::Stale, "deadline", started));
             }

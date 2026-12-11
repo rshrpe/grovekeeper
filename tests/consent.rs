@@ -206,3 +206,32 @@ fn queries_are_denied_when_off_or_session_off() {
         .unwrap();
     assert_eq!(output.status.code(), Some(5));
 }
+
+#[test]
+fn hook_dispatch_in_an_off_repository_builds_nothing() {
+    let env = Env::new();
+    let repo = env.repo("r");
+    let path = repo.to_str().unwrap();
+    assert!(
+        env.gk(&["enable", "graph", path, "--hooks", "--no-backfill"])
+            .status
+            .success()
+    );
+    // Shims left installed by hand while the repository goes back to off.
+    env.git(&repo, &["config", "grovekeeper.mode", "off"]);
+    assert!(!repo.join(".grovekeeper").exists());
+    let hooks = repo.join(".git/grovekeeper/hooks");
+    assert!(hooks.join("post-checkout").is_file());
+    env.git(&repo, &["checkout", "-q", "-b", "other"]);
+    let state = repo.join(".git/grovekeeper");
+    let output = env
+        .cmd(env!("CARGO_BIN_EXE_grovekeeper"))
+        .current_dir(&repo)
+        .arg("hook-dispatch")
+        .arg(&state)
+        .args(["post-checkout", "0", "0", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!repo.join(".grovekeeper").exists());
+}

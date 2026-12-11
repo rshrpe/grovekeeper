@@ -16,7 +16,12 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
+/// Graph work ends this long after process start. The ceiling is 2 s; the 0.3 s
+/// margin covers parses already in flight when the deadline passes (up to about
+/// 0.2 s each) and the save.
+const HOOK_BUDGET: Duration = Duration::from_millis(1700);
 const EVENTS: [&str; 3] = ["post-checkout", "post-merge", "post-rewrite"];
 const HOOKS: [&str; 28] = [
     "applypatch-msg",
@@ -736,9 +741,15 @@ pub fn refresh_all() -> Result<()> {
 
 // Dispatch -----------------------------------------------------------------------
 
-/// Tell grovekeeper a Git event happened in this worktree. Never fails Git.
-/// Does nothing until the graph exists (Task 10).
-fn graph_event(_root: &Path, _event: &str) {}
+/// Bring the worktree's graph up to date after a Git event when its policy
+/// allows graph work. Never fails Git; all grovekeeper work, lock waits
+/// included, ends `HOOK_BUDGET` after process start. A build that misses the
+/// deadline leaves its parsed facts cached for the next `ensure`.
+fn graph_event(root: &Path, started: Instant) {
+    if crate::policy::require_graph(root, crate::policy::SessionMode::Default, false).is_ok() {
+        let _ = crate::graph::ensure(root, Some(started + HOOK_BUDGET));
+    }
+}
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     status
@@ -770,7 +781,7 @@ fn run_original(original: &Path, args: &[OsString]) -> std::io::Result<i32> {
 /// The hook entry point the shim runs. Returns the exit code for Git: the
 /// original hook's, or 1 when the shim state is damaged (an original hook must
 /// never be skipped silently). A grovekeeper failure never changes the code.
-pub fn dispatch(state: &Path, hook: &str, args: &[OsString]) -> i32 {
+pub fn dispatch(state: &Path, hook: &str, args: &[OsString], started: Instant) -> i32 {
     if !HOOKS.contains(&hook) {
         return 1;
     }
@@ -806,7 +817,14 @@ pub fn dispatch(state: &Path, hook: &str, args: &[OsString]) -> i32 {
     if EVENTS.contains(&hook)
         && let Ok(root) = git::root(Path::new("."))
     {
-        graph_event(&root, hook);
+        // A grovekeeper panic must not stop the original hook or change the exit
+        // code; its message is suppressed too.
+        let noisy = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            graph_event(&root, started)
+        }));
+        std::panic::set_hook(noisy);
     }
     if !is_executable(&original) {
         return 0;

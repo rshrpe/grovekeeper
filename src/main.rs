@@ -145,7 +145,7 @@ enum Switch {
 }
 
 /// The exit code on success.
-fn run(cli: Cli) -> anyhow::Result<u8> {
+fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
     match cli.command {
         Command::Config => {
             let config = grovekeeper::config::load()?;
@@ -180,7 +180,7 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             }
         }
         Command::HookDispatch { state, hook, args } => {
-            std::process::exit(grovekeeper::hooks::dispatch(&state, &hook, &args));
+            std::process::exit(grovekeeper::hooks::dispatch(&state, &hook, &args, started));
         }
         Command::Debug {
             action: DebugAction::Facts { file },
@@ -277,7 +277,8 @@ fn path_or_cwd(path: Option<PathBuf>) -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let started = std::time::Instant::now();
+    match run(Cli::parse(), started) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let denied = error.downcast_ref::<Denied>().is_some();

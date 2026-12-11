@@ -42,6 +42,8 @@ pub struct Analysis {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stored {
     pub engine_version: u32,
+    /// Milliseconds the build spent after scanning (assemble, analyze, re-stat).
+    pub finish_ms: u64,
     /// Wall clock (ns since the epoch) when the build, or the last index refresh, started.
     pub build_started_ns: i128,
     /// RFC 3339, UTC.

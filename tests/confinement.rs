@@ -40,6 +40,7 @@ fn node(file: &str) -> Node {
 fn stored(files: &[&str]) -> Stored {
     Stored {
         engine_version: grovekeeper::graph::ENGINE_VERSION,
+        finish_ms: 0,
         build_started_ns: 0,
         built_at: String::new(),
         head: None,
