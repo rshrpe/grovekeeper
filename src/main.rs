@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use grovekeeper::policy::{self, Denied, Mode, SessionMode};
+use grovekeeper::policy::{self, Mode, SessionMode};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -124,6 +124,8 @@ enum Command {
         #[command(subcommand)]
         action: MetricsAction,
     },
+    /// Serve the graph, memory and metrics tools over stdio (MCP).
+    Mcp,
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -358,6 +360,7 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Metrics { action } => metrics(action)?,
+        Command::Mcp => grovekeeper::mcp::run()?,
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
@@ -398,33 +401,15 @@ fn metrics(action: MetricsAction) -> anyhow::Result<()> {
         } => {
             let payload: serde_json::Value = serde_json::from_str(&json)
                 .map_err(|e| anyhow::anyhow!("--json is not valid JSON: {e}"))?;
-            let policy = policy::require_graph(&path, SessionMode::Default, false)?;
-            let repo = grovekeeper::memory::Repo::of(&policy.worktree_root)?;
-            let branch =
-                match (&branch, &session) {
-                    (Some(branch), _) => Some(branch.clone()),
-                    (None, Some(_)) => None,
-                    (None, None) => Some(repo.branch.clone().ok_or_else(|| {
-                        anyhow::anyhow!("detached HEAD: give --branch or --session")
-                    })?),
-                };
-            for (name, value) in [("branch", &branch), ("session", &session)] {
-                if let Some(value) = value
-                    && (value.is_empty()
-                        || value.len() > 255
-                        || value.chars().any(char::is_control))
-                {
-                    anyhow::bail!("--{name} must be 1 to 255 printable characters");
-                }
-            }
-            store.record_event(
+            metrics::record_event(
+                &mut store,
                 &kind,
-                &repo.common_git_dir,
-                branch.as_deref(),
-                session.as_deref(),
+                &path,
+                branch,
+                session,
                 &payload,
-            )?;
-            serde_json::json!({ "recorded": kind, "branch": branch, "session": session })
+                SessionMode::Default,
+            )?
         }
         MetricsAction::Evidence { path, branch } => {
             let root = grovekeeper::git::root(&path)?;
@@ -486,18 +471,7 @@ fn main() -> ExitCode {
     match run(Cli::parse(), started) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            let denied = error.downcast_ref::<Denied>().is_some();
-            let memory = error.downcast_ref::<grovekeeper::memory::RequestError>();
-            let kind = match error.downcast_ref::<grovekeeper::graph::query::Failure>() {
-                Some(failure) => failure.kind,
-                None if denied => "denied",
-                None if memory.is_some() => "invalid_memory_request",
-                None => "error",
-            };
-            let mut report = serde_json::json!({ "error": kind, "reason": format!("{error:#}") });
-            if let Some(memory) = memory.filter(|m| !m.duplicates.is_empty()) {
-                report["duplicates"] = memory.duplicates.clone().into();
-            }
+            let (report, denied) = grovekeeper::errors::report(&error);
             eprintln!("{report}");
             if denied {
                 ExitCode::from(5)

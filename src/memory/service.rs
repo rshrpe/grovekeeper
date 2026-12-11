@@ -181,6 +181,47 @@ const TABLE: [Action; 7] = [
     },
 ];
 
+/// The JSON Schema `properties` and `required` of an action's own fields (the
+/// caller adds `project_path` and `allow_once`); `None` for an unknown action.
+/// `writes` tells whether the action changes the vault.
+pub fn schema(action: &str) -> Option<(Value, Vec<&'static str>, bool)> {
+    let definition = TABLE.iter().find(|a| a.name == action)?;
+    let mut properties = Map::new();
+    for prop in definition.props {
+        let mut rule = match prop.rule {
+            Rule::Text => json!({ "type": "string", "minLength": 1 }),
+            Rule::Date => json!({ "type": "string", "format": "date" }),
+            Rule::Choice(allowed) => json!({ "type": "string", "enum": allowed }),
+            Rule::Int(min, max) => json!({ "type": "integer", "minimum": min, "maximum": max }),
+            Rule::Bool => json!({ "type": "boolean" }),
+            Rule::Confirmed => json!({ "type": "boolean", "const": true }),
+        };
+        if let Some(default) = prop.default {
+            rule["default"] = serde_json::from_str(default).expect("defaults are valid JSON");
+        }
+        if let Some(text) = field_description(prop.name) {
+            rule["description"] = text.into();
+        }
+        properties.insert(prop.name.to_string(), rule);
+    }
+    Some((Value::Object(properties), definition.required.to_vec(), definition.writes))
+}
+
+fn field_description(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "query" => "Required relevance terms for the current task.",
+        "include_audit" => "Also return the note's full metadata and audit history, for historical investigations only.",
+        "source" => "Evidence or source context supporting this action.",
+        "verify_by" => "Optional UTC date (YYYY-MM-DD) by which the note should be re-verified against current source.",
+        "stale_after" => "Optional UTC date (YYYY-MM-DD) after which the note must not be relied on without re-verification.",
+        "scope" => "general (only when enabled, and only for accepted notes the user approved for all repositories) stores a lesson in General/Memory, searched after repository notes everywhere.",
+        "duplicate_ok" => "A save whose title nearly matches a current note is refused and returns those notes. Set true only after the user saw them and still wants a separate note.",
+        "confirmed" => "Must be true only after actual explicit user approval of this exact content or transition. Never infer approval.",
+        "confirmation" => "Context identifying the user's explicit approval; not a model-generated claim of permission.",
+        _ => return None,
+    })
+}
+
 fn check(name: &str, rule: Rule, value: &Value) -> Result<()> {
     match rule {
         Rule::Text | Rule::Date | Rule::Choice(_) => {

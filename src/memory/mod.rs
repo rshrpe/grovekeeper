@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-pub use service::{ACTIONS, handle};
+pub use service::{ACTIONS, handle, schema};
 
 /// An invalid memory request, note, transition or storage problem; reported
 /// with error kind `invalid_memory_request`. A refused save of a near-duplicate

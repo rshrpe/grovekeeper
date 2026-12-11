@@ -31,10 +31,11 @@ pub const TOOLS: [&str; 11] = [
 const MAX_NEIGHBOURS_PER_HIT: usize = 10;
 const MAX_COMMUNITY_MEMBERS: usize = 200;
 const MAX_LIMIT: usize = 200;
-const MAX_SECTION_LINES: usize = 400;
+pub const MAX_SECTION_LINES: usize = 400;
 const MAX_SECTION_BYTES: u64 = 1 << 20;
-const MAX_AFFECTED_DEPTH: usize = 10;
-const MAX_PATH_DEPTH: usize = 50;
+pub const MAX_AFFECTED_DEPTH: usize = 10;
+pub const MAX_PATH_DEPTH: usize = 50;
+pub const MAX_NEIGHBOUR_DEPTH: usize = 2;
 
 /// A failure reported as `{"error": kind, "reason": text}` (exit status 1).
 #[derive(Debug)]
@@ -410,7 +411,7 @@ fn get_neighbors(ix: &Index, args: GetNeighbors) -> Result<Value> {
         .map(|names| names.iter().map(|n| edge_kind(n)).collect())
         .transpose()?;
     let start = ix.find(&args.id)?;
-    let depth = args.depth.clamp(1, 2);
+    let depth = args.depth.clamp(1, MAX_NEIGHBOUR_DEPTH);
     let limit = cap(args.limit);
     let mut seen = HashSet::from([start]);
     let mut frontier = vec![start];

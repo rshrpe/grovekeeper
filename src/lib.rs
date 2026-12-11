@@ -1,9 +1,11 @@
 pub mod config;
 pub mod enable;
+pub mod errors;
 pub mod git;
 pub mod graph;
 pub mod harness;
 pub mod hooks;
+pub mod mcp;
 pub mod memory;
 pub mod metrics;
 pub mod policy;

@@ -17,7 +17,7 @@ pub mod setup;
 pub mod store;
 pub mod workitems;
 
-use crate::policy::{self, Mode};
+use crate::policy::{self, Mode, SessionMode};
 use crate::{config, git, harness, registry, state};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -918,6 +918,45 @@ fn repo_key_for(store: &Store, path: &Path) -> Result<Option<String>> {
         .into_iter()
         .find(|(key, worktree)| *key == wanted || *worktree == wanted)
         .map(|(key, _)| key))
+}
+
+/// Record an event for a branch or session of an enabled repository (consent
+/// as for graph work, never a one-operation permission).
+pub fn record_event(
+    store: &mut Store,
+    kind: &str,
+    path: &Path,
+    branch: Option<String>,
+    session: Option<String>,
+    payload: &serde_json::Value,
+    mode: SessionMode,
+) -> Result<serde_json::Value> {
+    let policy = policy::require_graph(path, mode, false)?;
+    let repo = crate::memory::Repo::of(&policy.worktree_root)?;
+    let branch = match (&branch, &session) {
+        (Some(branch), _) => Some(branch.clone()),
+        (None, Some(_)) => None,
+        (None, None) => Some(
+            repo.branch
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("detached HEAD: give a branch or a session"))?,
+        ),
+    };
+    for (name, value) in [("branch", &branch), ("session", &session)] {
+        if let Some(value) = value
+            && (value.is_empty() || value.len() > 255 || value.chars().any(char::is_control))
+        {
+            bail!("{name} must be 1 to 255 printable characters");
+        }
+    }
+    store.record_event(
+        kind,
+        &repo.common_git_dir,
+        branch.as_deref(),
+        session.as_deref(),
+        payload,
+    )?;
+    Ok(serde_json::json!({ "recorded": kind, "branch": branch, "session": session }))
 }
 
 /// Delete what was recorded for one repository, or for all. Returns the session rows deleted.
