@@ -1,4 +1,3 @@
 setupAgentStartupPolicy: wait-for-setup
 scripts:
-  setup: uv sync --frozen --python 3.12
-  archive: graphify-worktree retire prepare . --apply
+  setup: cargo build --release --locked

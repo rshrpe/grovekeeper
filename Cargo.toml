@@ -1,0 +1,22 @@
+[package]
+name = "grovekeeper"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+description = "Per-worktree code graphs, memory vault tools and session metrics for coding agents"
+
+[lib]
+name = "grovekeeper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "grovekeeper"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+toml = "1.2.3"

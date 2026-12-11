@@ -2,44 +2,30 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, rust-rewrite]
   pull_request:
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+  check:
+    name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          enable-cache: true
-      - name: Install locked dependencies
-        run: uv sync --frozen --python ${{ matrix.python }}
-      - name: Unit tests
-        run: uv run --frozen pytest -m "not integration"
-      - name: Integration tests (real git, Graphify and MCP under a disposable HOME)
-        run: uv run --frozen pytest -m integration
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
 
-  install:
-    name: install.sh / uninstall.sh end to end (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-      # The script runs both scripts under a disposable HOME, UV_TOOL_DIR and
-      # UV_TOOL_BIN_DIR with fake ~/.claude, ~/.codex and ~/.omp/agent; the
-      # runner's own HOME is never written.
-      - name: Install, reinstall and uninstall under a disposable HOME
-        run: tests/e2e/install_uninstall.sh
+      - uses: EmbarkStudios/cargo-deny-action@v2
