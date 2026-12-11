@@ -3,6 +3,7 @@
 //! extensions and the paths of enabled repositories only. Session files are
 //! known by a hash of their path; locations that were not recorded only as hashes.
 
+use super::checks::CheckRun;
 use crate::state;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -35,6 +36,9 @@ pub struct Session {
     pub turns: u64,
     pub tool_calls: u64,
     pub tool_errors: u64,
+    pub tool_errors_corrected: u64,
+    /// The recognised check runs, in order (program labels and results only).
+    pub checks: Vec<CheckRun>,
     pub edited_exts: Vec<String>,
     /// Hashes of the worktree roots the parts were attributed to.
     #[serde(skip)]
@@ -57,6 +61,9 @@ pub struct Seen {
     /// is attributed through the registry only to the root recorded here.
     pub cwd_roots: Vec<(Hash, Hash)>,
 }
+
+/// A snapshot's id and its sorted `(path, hash)` rows.
+type SetupSnapshot = (i64, Vec<(String, Hash)>);
 
 pub struct Store {
     conn: Connection,
@@ -115,6 +122,8 @@ const SCHEMA: &str = "
         turns INTEGER NOT NULL,
         tool_calls INTEGER NOT NULL,
         tool_errors INTEGER NOT NULL,
+        tool_errors_corrected INTEGER NOT NULL,
+        checks TEXT NOT NULL,
         edited_exts TEXT NOT NULL,
         root_hashes BLOB NOT NULL,
         setup_snapshot INTEGER,
@@ -137,6 +146,15 @@ const SCHEMA: &str = "
         unconsented_roots BLOB NOT NULL,
         cwd_roots BLOB NOT NULL
     );
+    CREATE TABLE setup_snapshots (id INTEGER PRIMARY KEY, taken INTEGER NOT NULL);
+    CREATE TABLE setup_files (
+        snapshot_id INTEGER NOT NULL REFERENCES setup_snapshots (id),
+        path TEXT NOT NULL,
+        hash BLOB NOT NULL,
+        repo_key TEXT,
+        PRIMARY KEY (snapshot_id, path)
+    );
+    CREATE INDEX setup_files_by_repo ON setup_files (repo_key);
     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
 
 fn version(conn: &Connection) -> Result<i32> {
@@ -218,7 +236,7 @@ impl Store {
     pub fn upsert_session(&self, session: &Session, files: &[Hash]) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO sessions VALUES
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 session.harness,
                 session.id,
@@ -235,6 +253,8 @@ impl Store {
                 session.turns as i64,
                 session.tool_calls as i64,
                 session.tool_errors as i64,
+                session.tool_errors_corrected as i64,
+                serde_json::to_string(&session.checks)?,
                 session.edited_exts.join(","),
                 join_hashes(&session.root_hashes),
                 session.setup_snapshot,
@@ -258,12 +278,14 @@ impl Store {
         let mut statement = self.conn.prepare(
             "SELECT harness, id, repo_key, worktree, branch, model, effort, started, ended,
                     tokens_in, tokens_out, tokens_cache, turns, tool_calls, tool_errors,
-                    edited_exts, root_hashes, setup_snapshot, before_tracking
+                    tool_errors_corrected, checks, edited_exts, root_hashes, setup_snapshot,
+                    before_tracking
              FROM sessions ORDER BY started, harness, id, repo_key",
         )?;
         let rows = statement.query_map([], |row| {
-            let exts: String = row.get(15)?;
-            let roots: Vec<u8> = row.get(16)?;
+            let checks: String = row.get(16)?;
+            let exts: String = row.get(17)?;
+            let roots: Vec<u8> = row.get(18)?;
             Ok(Session {
                 harness: row.get(0)?,
                 id: row.get(1)?,
@@ -280,14 +302,22 @@ impl Store {
                 turns: row.get::<_, i64>(12)? as u64,
                 tool_calls: row.get::<_, i64>(13)? as u64,
                 tool_errors: row.get::<_, i64>(14)? as u64,
+                tool_errors_corrected: row.get::<_, i64>(15)? as u64,
+                checks: serde_json::from_str(&checks).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        16,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
                 edited_exts: exts
                     .split(',')
                     .filter(|e| !e.is_empty())
                     .map(str::to_string)
                     .collect(),
                 root_hashes: split_hashes(&roots),
-                setup_snapshot: row.get(17)?,
-                before_tracking: row.get(18)?,
+                setup_snapshot: row.get(19)?,
+                before_tracking: row.get(20)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -332,17 +362,22 @@ impl Store {
         self.delete_where("s.harness = ?1 AND s.id = ?2", &[&harness, &id])
     }
 
-    /// Delete everything recorded for one repository. Later tasks add its work
-    /// items, events and setup-snapshot rows here.
+    /// Delete everything recorded for one repository: its sessions and its rows
+    /// in setup snapshots (harness-level setup files stay). Later tasks add its
+    /// work items and events here.
     pub fn delete_repo(&self, repo_key: &str) -> Result<usize> {
+        self.conn
+            .execute("DELETE FROM setup_files WHERE repo_key = ?1", [repo_key])?;
         self.delete_where("s.repo_key = ?1", &[&repo_key])
     }
 
-    /// The repositories with recorded sessions.
+    /// The repositories with recorded sessions or setup rows.
     pub fn repo_keys(&self) -> Result<Vec<String>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT DISTINCT repo_key FROM sessions ORDER BY repo_key")?;
+        let mut statement = self.conn.prepare(
+            "SELECT repo_key FROM sessions UNION
+                 SELECT repo_key FROM setup_files WHERE repo_key IS NOT NULL
+                 ORDER BY repo_key",
+        )?;
         let keys = statement
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
@@ -436,6 +471,80 @@ impl Store {
         self.conn.execute(
             "INSERT OR REPLACE INTO meta VALUES (?1, ?2)",
             params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The latest snapshot's `(path, hash)` rows, sorted, and its id.
+    pub fn latest_setup(&self) -> Result<Option<SetupSnapshot>> {
+        let Some(id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM setup_snapshots ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, hash FROM setup_files WHERE snapshot_id = ?1 ORDER BY path")?;
+        let rows = statement
+            .query_map([id], |row| {
+                let hash: Vec<u8> = row.get(1)?;
+                Ok((row.get(0)?, hash))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let files = rows
+            .into_iter()
+            .map(|(path, hash)| {
+                let hash = Hash::try_from(hash.as_slice()).map_err(|_| {
+                    anyhow::anyhow!("the metrics database holds a malformed setup hash")
+                })?;
+                Ok((path, hash))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some((id, files)))
+    }
+
+    /// Record `files` (`path`, `hash`, owning repository) as a new snapshot taken
+    /// at `taken`, unless the latest snapshot holds exactly these. Returns the
+    /// snapshot's id.
+    pub fn add_setup_snapshot(
+        &self,
+        taken: i64,
+        files: &[(String, Hash, Option<String>)],
+    ) -> Result<i64> {
+        let mut key: Vec<(String, Hash)> = files.iter().map(|(p, h, _)| (p.clone(), *h)).collect();
+        key.sort();
+        if let Some((id, latest)) = self.latest_setup()?
+            && latest == key
+        {
+            return Ok(id);
+        }
+        self.conn
+            .execute("INSERT INTO setup_snapshots (taken) VALUES (?1)", [taken])?;
+        let id = self.conn.last_insert_rowid();
+        for (path, hash, repo_key) in files {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO setup_files VALUES (?1, ?2, ?3, ?4)",
+                params![id, path, &hash[..], repo_key],
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// Point every session at the latest snapshot taken at or before its start;
+    /// a session with none is `before_tracking`.
+    pub fn assign_setup_snapshots(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "UPDATE sessions SET
+                 setup_snapshot = (SELECT id FROM setup_snapshots
+                                   WHERE taken <= sessions.started ORDER BY id DESC LIMIT 1),
+                 before_tracking = NOT EXISTS
+                                   (SELECT 1 FROM setup_snapshots WHERE taken <= sessions.started)",
         )?;
         Ok(())
     }

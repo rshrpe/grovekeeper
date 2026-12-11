@@ -7,8 +7,10 @@
 //! repository). A part counts only when its repository's mode is `graph` or
 //! `memory`, and a session counts not at all when it opted out.
 
+pub mod checks;
 pub mod claude;
 pub mod optout;
+pub mod setup;
 pub mod store;
 
 use crate::policy::{self, Mode};
@@ -32,6 +34,8 @@ pub struct ToolCall {
     pub failed: bool,
     /// The command's output goes through a pipe, so its exit status is unknown.
     pub piped: bool,
+    /// Unix seconds of the record that made the call (0 when unknown).
+    pub at: i64,
 }
 
 /// The records of one session that share one working directory.
@@ -123,6 +127,8 @@ pub struct CollectReport {
     pub pending: usize,
     /// Session files that could not be read; tried again next time.
     pub unreadable: usize,
+    /// Setup files that could not be read; their previous hash is kept.
+    pub setup_files_skipped: usize,
     /// Opt-out marker files that could not be read (skipped).
     pub markers_unreadable: usize,
 }
@@ -333,6 +339,7 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
     let (markers, markers_unreadable) = optout::load()?;
     report.markers_unreadable = markers_unreadable;
     let registry = registry::load()?;
+    report.setup_files_skipped = setup::snapshot(store, &registry.repos)?.1;
     let recent_ns = opts
         .skip_recent
         .map(|d| now_ns().saturating_sub(d.as_nanos() as i64));
@@ -418,6 +425,7 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
         }
     }
 
+    store.assign_setup_snapshots()?;
     // Markers written after a session was recorded delete it now.
     let sessions = store.sessions()?;
     report.sessions_deleted += store.transaction(|store| {
@@ -473,7 +481,7 @@ fn record(
         old_cwd_roots.extend_from_slice(&seen.cwd_roots);
     }
 
-    let mut merged: BTreeMap<PathBuf, (Session, u64)> = BTreeMap::new();
+    let mut merged: BTreeMap<PathBuf, (Session, u64, Vec<ToolCall>)> = BTreeMap::new();
     let mut all_roots = Vec::new();
     let mut recorded_roots = Vec::new();
     let mut unconsented_roots = Vec::new();
@@ -516,6 +524,7 @@ fn record(
                             ..Session::default()
                         },
                         0,
+                        Vec::new(),
                     )
                 });
                 merge(entry, part, root_hash);
@@ -580,7 +589,11 @@ fn record(
             report.sessions_deleted += store.delete_session(harness, &parsed.id)?;
             return Ok(());
         }
-        for (session, _) in merged.values() {
+        for (session, _, calls) in merged.values_mut() {
+            // Across parts, calls are read in the order they were made.
+            calls.sort_by_key(|call| call.at);
+            session.tool_errors_corrected = u64::from(checks::count_corrected(calls));
+            session.checks = checks::runs(calls);
             store.upsert_session(session, &file_hashes)?;
             report.sessions_recorded += 1;
         }
@@ -595,7 +608,11 @@ fn dedup(list: &mut Vec<Hash>) {
 
 /// Add a part to its repository's session; the part with most turns names the
 /// model and effort, the latest part the branch.
-fn merge((session, best_turns): &mut (Session, u64), part: &SessionPart, root_hash: Hash) {
+fn merge(
+    (session, best_turns, calls): &mut (Session, u64, Vec<ToolCall>),
+    part: &SessionPart,
+    root_hash: Hash,
+) {
     session.started = session.started.min(part.started);
     session.ended = session.ended.max(part.ended);
     session.tokens_in += part.tokens_in;
@@ -604,6 +621,7 @@ fn merge((session, best_turns): &mut (Session, u64), part: &SessionPart, root_ha
     session.turns += part.turns;
     session.tool_calls += part.tool_calls.len() as u64;
     session.tool_errors += part.tool_calls.iter().filter(|c| c.failed).count() as u64;
+    calls.extend(part.tool_calls.iter().cloned());
     if part.turns >= *best_turns && part.model.is_some() {
         *best_turns = part.turns;
         session.model = part.model.clone();
@@ -704,7 +722,7 @@ pub fn summary(store: &Store, filter: &SummaryFilter) -> Result<serde_json::Valu
             .push(session);
     }
     type Metric = fn(&Session) -> u64;
-    let metrics: [(&str, Metric); 7] = [
+    let metrics: [(&str, Metric); 8] = [
         ("tokens_in", |s| s.tokens_in),
         ("tokens_out", |s| s.tokens_out),
         ("tokens_cache", |s| s.tokens_cache),
@@ -712,6 +730,7 @@ pub fn summary(store: &Store, filter: &SummaryFilter) -> Result<serde_json::Valu
         ("turns", |s| s.turns),
         ("tool_calls", |s| s.tool_calls),
         ("tool_errors", |s| s.tool_errors),
+        ("tool_errors_corrected", |s| s.tool_errors_corrected),
     ];
     let mut harnesses = serde_json::Map::new();
     for (name, list) in by_harness {
@@ -727,9 +746,25 @@ pub fn summary(store: &Store, filter: &SummaryFilter) -> Result<serde_json::Valu
                 median(list.iter().map(|s| get(s)).collect()).into(),
             );
         }
+        // Sessions with at least one check run whose result is known.
+        let outcomes: Vec<bool> = list
+            .iter()
+            .filter_map(|s| checks::first_try_pass(&s.checks))
+            .collect();
+        let passed = outcomes.iter().filter(|p| **p).count();
+        let first_try = serde_json::json!({
+            "sessions": outcomes.len(),
+            "passed": passed,
+            "rate": (!outcomes.is_empty()).then(|| passed as f64 / outcomes.len() as f64),
+        });
         harnesses.insert(
             name.into(),
-            serde_json::json!({ "sessions": list.len(), "totals": totals, "medians": medians }),
+            serde_json::json!({
+                "sessions": list.len(),
+                "totals": totals,
+                "medians": medians,
+                "first_try_pass": first_try,
+            }),
         );
     }
     let last_collect = match store.meta("last_collect")? {

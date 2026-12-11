@@ -126,3 +126,29 @@ fn unknown_records_and_a_truncated_last_line_are_counted_not_fatal() {
     assert_eq!(parts[0].turns, 1);
     assert_eq!(parts[0].tokens_in, 5);
 }
+
+#[test]
+fn checks_corrections_and_first_try_pass_are_read_from_shell_calls() {
+    use grovekeeper::metrics::checks;
+    let (parts, skipped) = parse_session("-work-checks/5e5510a1-0000-4000-8000-00000000d004.jsonl");
+    assert_eq!(skipped, 0);
+    let calls = &parts[0].tool_calls;
+    assert_eq!(calls.len(), 4);
+    // The failed `cargo test` is followed by a passing one: one correction.
+    assert_eq!(checks::count_corrected(calls), 1);
+    // The piped run has an unknown result and is left out; a quoted `|` is no pipe.
+    let runs = checks::runs(calls);
+    let seen: Vec<(&str, Option<bool>)> = runs
+        .iter()
+        .map(|r| (r.program.as_str(), r.passed))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("cargo test", Some(false)),
+            ("cargo test", Some(true)),
+            ("cargo test", None)
+        ]
+    );
+    assert_eq!(checks::first_try_pass(&runs), Some(false));
+}

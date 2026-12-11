@@ -270,14 +270,6 @@ fn extension(path: &str) -> Option<String> {
         .then(|| ext.to_ascii_lowercase())
 }
 
-/// A shell command whose output goes through a pipe (`|`, not `||`).
-pub fn is_piped(command: &str) -> bool {
-    let bytes = command.as_bytes();
-    bytes.iter().enumerate().any(|(i, &b)| {
-        b == b'|' && bytes.get(i + 1) != Some(&b'|') && (i == 0 || bytes[i - 1] != b'|')
-    })
-}
-
 fn most_common(counts: HashMap<String, u64>) -> Option<String> {
     counts
         .into_iter()
@@ -370,7 +362,8 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                 parts.len() - 1
             });
             let part = &mut parts[index];
-            if let Some(time) = record.timestamp.as_deref().and_then(timestamp) {
+            let record_time = record.timestamp.as_deref().and_then(timestamp);
+            if let Some(time) = record_time {
                 part.part.started = part.part.started.min(time);
                 part.part.ended = part.part.ended.max(time);
             }
@@ -436,7 +429,7 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                 } else {
                     None
                 };
-                let piped = command.as_deref().is_some_and(is_piped);
+                let piped = command.as_deref().is_some_and(super::checks::is_piped);
                 if let Some(tool_id) = block.id {
                     tool_ids.insert(tool_id, (index, part.part.tool_calls.len()));
                 }
@@ -445,6 +438,7 @@ pub fn parse(name: &str, files: &[PathBuf]) -> Result<ParseResult> {
                     command,
                     failed: false,
                     piped,
+                    at: record_time.unwrap_or(0),
                 });
             }
         }
