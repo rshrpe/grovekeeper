@@ -1,0 +1,442 @@
+//! The metrics database: `<state>/metrics/metrics.sqlite` (`0600` in a `0700`
+//! directory). It holds counts, fixed tags, identifiers, branch names, file
+//! extensions and the paths of enabled repositories only. Session files are
+//! known by a hash of their path; locations that were not recorded only as hashes.
+
+use crate::state;
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The schema this binary writes. Migrations only move forward; a newer
+/// database is refused rather than modified.
+pub const SCHEMA_VERSION: i32 = 1;
+
+pub type Hash = [u8; 32];
+
+/// One session's parts in one repository, merged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Session {
+    pub harness: String,
+    pub id: String,
+    /// The repository's common Git directory.
+    pub repo_key: String,
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Unix seconds.
+    pub started: i64,
+    pub ended: i64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub tokens_cache: u64,
+    pub turns: u64,
+    pub tool_calls: u64,
+    pub tool_errors: u64,
+    pub edited_exts: Vec<String>,
+    /// Hashes of the worktree roots the parts were attributed to.
+    #[serde(skip)]
+    pub root_hashes: Vec<Hash>,
+    pub setup_snapshot: Option<i64>,
+    pub before_tracking: bool,
+}
+
+/// What is remembered about a session file between collects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub parser_version: u32,
+    /// Roots of parts that were not recorded (for a part that could not be
+    /// attributed: every ancestor of its `cwd`), so enabling one re-reads the file.
+    pub unconsented_roots: Vec<Hash>,
+    /// `(cwd, root)` for each `cwd` seen while it existed: the worktree root Git
+    /// gave for it, or the `cwd` itself outside any repository. A removed `cwd`
+    /// is attributed through the registry only to the root recorded here.
+    pub cwd_roots: Vec<(Hash, Hash)>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+pub fn path() -> Result<PathBuf> {
+    Ok(state::private_dir(state::state_dir()?.join("metrics"))?.join("metrics.sqlite"))
+}
+
+fn join_hashes(hashes: &[Hash]) -> Vec<u8> {
+    hashes.concat()
+}
+
+fn split_hashes(bytes: &[u8]) -> Vec<Hash> {
+    bytes
+        .chunks_exact(32)
+        .map(|chunk| chunk.try_into().expect("32-byte chunk"))
+        .collect()
+}
+
+fn join_pairs(pairs: &[(Hash, Hash)]) -> Vec<u8> {
+    pairs
+        .iter()
+        .flat_map(|(a, b)| a.iter().chain(b))
+        .copied()
+        .collect()
+}
+
+fn split_pairs(bytes: &[u8]) -> Vec<(Hash, Hash)> {
+    bytes
+        .chunks_exact(64)
+        .map(|chunk| {
+            let (a, b) = chunk.split_at(32);
+            (
+                a.try_into().expect("32 bytes"),
+                b.try_into().expect("32 bytes"),
+            )
+        })
+        .collect()
+}
+
+const SCHEMA: &str = "
+    CREATE TABLE sessions (
+        harness TEXT NOT NULL,
+        id TEXT NOT NULL,
+        repo_key TEXT NOT NULL,
+        worktree TEXT NOT NULL,
+        branch TEXT,
+        model TEXT,
+        effort TEXT,
+        started INTEGER NOT NULL,
+        ended INTEGER NOT NULL,
+        tokens_in INTEGER NOT NULL,
+        tokens_out INTEGER NOT NULL,
+        tokens_cache INTEGER NOT NULL,
+        turns INTEGER NOT NULL,
+        tool_calls INTEGER NOT NULL,
+        tool_errors INTEGER NOT NULL,
+        edited_exts TEXT NOT NULL,
+        root_hashes BLOB NOT NULL,
+        setup_snapshot INTEGER,
+        before_tracking INTEGER NOT NULL,
+        PRIMARY KEY (harness, id, repo_key)
+    );
+    CREATE TABLE session_files (
+        harness TEXT NOT NULL,
+        id TEXT NOT NULL,
+        repo_key TEXT NOT NULL,
+        path_hash BLOB NOT NULL,
+        PRIMARY KEY (harness, id, repo_key, path_hash)
+    );
+    CREATE INDEX session_files_by_path ON session_files (path_hash);
+    CREATE TABLE files (
+        path_hash BLOB PRIMARY KEY,
+        size INTEGER NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        parser_version INTEGER NOT NULL,
+        unconsented_roots BLOB NOT NULL,
+        cwd_roots BLOB NOT NULL
+    );
+    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
+fn version(conn: &Connection) -> Result<i32> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        bail!(
+            "the metrics database has version {version}, newer than this grovekeeper knows \
+             ({SCHEMA_VERSION}); upgrade grovekeeper"
+        );
+    }
+    Ok(version)
+}
+
+fn add_unique(list: &mut Vec<Hash>, items: impl IntoIterator<Item = Hash>) {
+    for item in items {
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+}
+
+impl Store {
+    pub fn open() -> Result<Store> {
+        Store::open_at(&path()?)
+    }
+
+    pub fn open_at(path: &Path) -> Result<Store> {
+        // Create the file `0600` (no symlink followed) before SQLite opens it;
+        // SQLite gives its journal the database file's permissions.
+        drop(
+            state::open_regular(path, true)
+                .with_context(|| format!("cannot open {}", path.display()))?,
+        );
+        let conn = Connection::open(path)
+            .with_context(|| format!("cannot open the metrics database {}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // Deleted rows (opt-outs, forget) are overwritten, not left in free pages.
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        let mut store = Store { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        if version(&self.conn)? == SCHEMA_VERSION {
+            return Ok(());
+        }
+        self.transaction(|store| {
+            // Read again under the write lock: another process may have migrated.
+            let version = version(&store.conn)?;
+            // Later schema versions add their forward-only steps here.
+            if version < 1 {
+                store.conn.execute_batch(SCHEMA)?;
+            }
+            store
+                .conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            Ok(())
+        })
+    }
+
+    /// Run `work` in one write transaction.
+    pub fn transaction<T>(&mut self, work: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match work(self) {
+            Ok(value) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    /// Insert or replace the row keyed `(harness, id, repo_key)` and the hashes
+    /// of the files it came from.
+    pub fn upsert_session(&self, session: &Session, files: &[Hash]) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO sessions VALUES
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            params![
+                session.harness,
+                session.id,
+                session.repo_key,
+                session.worktree,
+                session.branch,
+                session.model,
+                session.effort,
+                session.started,
+                session.ended,
+                session.tokens_in as i64,
+                session.tokens_out as i64,
+                session.tokens_cache as i64,
+                session.turns as i64,
+                session.tool_calls as i64,
+                session.tool_errors as i64,
+                session.edited_exts.join(","),
+                join_hashes(&session.root_hashes),
+                session.setup_snapshot,
+                session.before_tracking,
+            ],
+        )?;
+        self.conn.execute(
+            "DELETE FROM session_files WHERE harness = ?1 AND id = ?2 AND repo_key = ?3",
+            params![session.harness, session.id, session.repo_key],
+        )?;
+        for file in files {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO session_files VALUES (?1, ?2, ?3, ?4)",
+                params![session.harness, session.id, session.repo_key, &file[..]],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn sessions(&self) -> Result<Vec<Session>> {
+        let mut statement = self.conn.prepare(
+            "SELECT harness, id, repo_key, worktree, branch, model, effort, started, ended,
+                    tokens_in, tokens_out, tokens_cache, turns, tool_calls, tool_errors,
+                    edited_exts, root_hashes, setup_snapshot, before_tracking
+             FROM sessions ORDER BY started, harness, id, repo_key",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let exts: String = row.get(15)?;
+            let roots: Vec<u8> = row.get(16)?;
+            Ok(Session {
+                harness: row.get(0)?,
+                id: row.get(1)?,
+                repo_key: row.get(2)?,
+                worktree: row.get(3)?,
+                branch: row.get(4)?,
+                model: row.get(5)?,
+                effort: row.get(6)?,
+                started: row.get(7)?,
+                ended: row.get(8)?,
+                tokens_in: row.get::<_, i64>(9)? as u64,
+                tokens_out: row.get::<_, i64>(10)? as u64,
+                tokens_cache: row.get::<_, i64>(11)? as u64,
+                turns: row.get::<_, i64>(12)? as u64,
+                tool_calls: row.get::<_, i64>(13)? as u64,
+                tool_errors: row.get::<_, i64>(14)? as u64,
+                edited_exts: exts
+                    .split(',')
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                root_hashes: split_hashes(&roots),
+                setup_snapshot: row.get(17)?,
+                before_tracking: row.get(18)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete the rows matching `filter` (an SQL condition on `sessions`) and
+    /// move their root hashes into their files' `unconsented_roots`, so a later
+    /// enable of that repository imports them again.
+    fn delete_where(&self, filter: &str, values: &[&dyn rusqlite::ToSql]) -> Result<usize> {
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT s.root_hashes, f.path_hash FROM sessions s
+             JOIN session_files f USING (harness, id, repo_key) WHERE {filter}"
+        ))?;
+        let pairs = statement
+            .query_map(values, |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (roots, file) in pairs {
+            let Ok(file) = Hash::try_from(file.as_slice()) else {
+                continue;
+            };
+            if let Some(mut seen) = self.seen(&file)? {
+                add_unique(&mut seen.unconsented_roots, split_hashes(&roots));
+                self.set_seen(&file, &seen)?;
+            }
+        }
+        self.conn.execute(
+            &format!(
+                "DELETE FROM session_files WHERE (harness, id, repo_key) IN
+                 (SELECT harness, id, repo_key FROM sessions s WHERE {filter})"
+            ),
+            values,
+        )?;
+        Ok(self
+            .conn
+            .execute(&format!("DELETE FROM sessions AS s WHERE {filter}"), values)?)
+    }
+
+    /// Delete every row of a session (all repositories). Returns the rows deleted.
+    pub fn delete_session(&self, harness: &str, id: &str) -> Result<usize> {
+        self.delete_where("s.harness = ?1 AND s.id = ?2", &[&harness, &id])
+    }
+
+    /// Delete everything recorded for one repository. Later tasks add its work
+    /// items, events and setup-snapshot rows here.
+    pub fn delete_repo(&self, repo_key: &str) -> Result<usize> {
+        self.delete_where("s.repo_key = ?1", &[&repo_key])
+    }
+
+    /// The repositories with recorded sessions.
+    pub fn repo_keys(&self) -> Result<Vec<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT DISTINCT repo_key FROM sessions ORDER BY repo_key")?;
+        let keys = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    /// The recorded `(repo_key, worktree)` pairs.
+    pub fn worktrees(&self) -> Result<Vec<(String, String)>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT DISTINCT repo_key, worktree FROM sessions")?;
+        let pairs = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(pairs)
+    }
+
+    pub fn seen(&self, path_hash: &Hash) -> Result<Option<Seen>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT size, mtime_ns, parser_version, unconsented_roots, cwd_roots
+                 FROM files WHERE path_hash = ?1",
+                [&path_hash[..]],
+                |row| {
+                    Ok(Seen {
+                        size: row.get::<_, i64>(0)? as u64,
+                        mtime_ns: row.get(1)?,
+                        parser_version: row.get(2)?,
+                        unconsented_roots: split_hashes(&row.get::<_, Vec<u8>>(3)?),
+                        cwd_roots: split_pairs(&row.get::<_, Vec<u8>>(4)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_seen(&self, path_hash: &Hash, seen: &Seen) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &path_hash[..],
+                seen.size as i64,
+                seen.mtime_ns,
+                seen.parser_version,
+                join_hashes(&seen.unconsented_roots),
+                join_pairs(&seen.cwd_roots),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete the rows of this harness's sessions that came from `files` under
+    /// another id (an id the parser no longer gives them).
+    pub fn delete_other_ids(&self, harness: &str, id: &str, files: &[Hash]) -> Result<()> {
+        for file in files {
+            let keys: Vec<(String, String)> = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT id, repo_key FROM session_files
+                     WHERE harness = ?1 AND path_hash = ?2 AND id != ?3",
+                )?
+                .query_map(params![harness, &file[..], id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (other, repo_key) in keys {
+                for table in ["sessions", "session_files"] {
+                    self.conn.execute(
+                        &format!(
+                            "DELETE FROM {table} WHERE harness = ?1 AND id = ?2 AND repo_key = ?3"
+                        ),
+                        params![harness, other, repo_key],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+}

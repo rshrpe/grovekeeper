@@ -82,6 +82,29 @@ pub struct Policy {
     pub once: bool,
 }
 
+fn mode_of(entries: &[(String, Option<String>)]) -> Result<Option<Mode>> {
+    let modes: Vec<Option<&str>> = entries
+        .iter()
+        .filter(|(key, _)| key == MODE_KEY)
+        .map(|(_, value)| value.as_deref())
+        .collect();
+    Ok(match modes.as_slice() {
+        [] => None,
+        [first, rest @ ..] => match first.and_then(Mode::parse) {
+            Some(mode) if rest.iter().all(|value| *value == *first) => Some(mode),
+            _ => bail!("invalid or conflicting grovekeeper.mode; configure off, graph or memory"),
+        },
+    })
+}
+
+/// The saved mode of the clone whose common Git directory is `common`
+/// (works when every worktree of it is gone).
+pub fn saved_mode(common: &Path) -> Result<Option<Mode>> {
+    mode_of(&git::config_entries(common, MODE_KEY_PATTERN)?)
+}
+
+const MODE_KEY_PATTERN: &str = r"^grovekeeper\.mode$";
+
 /// The policy of the repository containing `path`. `session` is the in-process
 /// session mode; `GROVEKEEPER_SESSION=off` overrides it. `once` records a
 /// one-operation permission, honoured by `require_*` and never over a session off.
@@ -89,19 +112,7 @@ pub fn get(path: &Path, session: SessionMode, once: bool) -> Result<Policy> {
     let root = git::root(path)?;
     let common = git::common_dir(&root)?;
     let entries = git::config_entries(&common, r"^grovekeeper\.")?;
-
-    let modes: Vec<Option<&str>> = entries
-        .iter()
-        .filter(|(key, _)| key == MODE_KEY)
-        .map(|(_, value)| value.as_deref())
-        .collect();
-    let saved = match modes.as_slice() {
-        [] => None,
-        [first, rest @ ..] => match first.and_then(Mode::parse) {
-            Some(mode) if rest.iter().all(|value| *value == *first) => Some(mode),
-            _ => bail!("invalid or conflicting grovekeeper.mode; configure off, graph or memory"),
-        },
-    };
+    let saved = mode_of(&entries)?;
     let general_memory = {
         let values: Vec<&Option<String>> = entries
             .iter()

@@ -23,10 +23,11 @@ libc = "0.2"
 postcard = { version = "1", features = ["use-std"] }
 rayon = "1"
 regex = "1.13.2"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha2 = "0.11.3"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 toml = "1.2.3"
 tree-sitter = "0.27"
 tree-sitter-c = "0.24"

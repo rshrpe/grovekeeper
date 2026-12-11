@@ -1,0 +1,745 @@
+//! Session metrics: parse the harnesses' own session files, keep counts for
+//! session parts in enabled repositories, and never anything else.
+//!
+//! A part is attributed by its working directory: an existing `cwd` through
+//! Git; a removed one through the registry of enabled worktree paths (unless the
+//! file recorded that `cwd` as unconsented while it existed, as for a nested
+//! repository). A part counts only when its repository's mode is `graph` or
+//! `memory`, and a session counts not at all when it opted out.
+
+pub mod claude;
+pub mod optout;
+pub mod store;
+
+use crate::policy::{self, Mode};
+use crate::{config, git, harness, registry, state};
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+use store::{Hash, Seen, Session, Store};
+
+/// Files larger than this are left for `enable` or a full collect when a budget is set.
+pub const LARGE_FILE: u64 = 20 * 1024 * 1024;
+const PROGRESS_EVERY: usize = 500;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    pub tool: String,
+    /// The shell command, used in memory to classify checks; never stored.
+    pub command: Option<String>,
+    pub failed: bool,
+    /// The command's output goes through a pipe, so its exit status is unknown.
+    pub piped: bool,
+}
+
+/// The records of one session that share one working directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPart {
+    pub id: String,
+    pub harness: &'static str,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub branch: Option<String>,
+    /// Unix seconds.
+    pub started: i64,
+    pub ended: i64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub tokens_cache: u64,
+    pub turns: u64,
+    pub tool_calls: Vec<ToolCall>,
+    pub edited_exts: BTreeSet<String>,
+    pub opted_out: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParseResult {
+    /// The session id to store: an identifier from the records, never a file name.
+    pub id: String,
+    pub parts: Vec<SessionPart>,
+    pub lines_skipped: u64,
+}
+
+/// A session: its id and all its files.
+pub type SessionFiles = (String, Vec<PathBuf>);
+
+/// What collection needs from a harness's session format.
+pub struct Parser {
+    pub harness: &'static str,
+    /// Stored per file; a change re-reads every file.
+    pub version: u32,
+    /// Every session under one of the harness's session roots: (id, files).
+    pub discover: fn(&Path) -> Vec<SessionFiles>,
+    /// The session a file belongs to: (id, all its files).
+    pub session_files: fn(&Path) -> Option<SessionFiles>,
+    /// Whether a file outside the session roots is in this format.
+    pub recognises: fn(&Path) -> bool,
+    pub parse: fn(&str, &[PathBuf]) -> Result<ParseResult>,
+}
+
+pub fn parsers() -> Vec<Parser> {
+    vec![Parser {
+        harness: claude::HARNESS,
+        version: claude::PARSER_VERSION,
+        discover: claude::discover,
+        session_files: claude::session_files,
+        recognises: claude::recognises,
+        parse: claude::parse,
+    }]
+}
+
+pub fn hash_path(path: &Path) -> Hash {
+    *blake3::hash(path.as_os_str().as_encoded_bytes()).as_bytes()
+}
+
+#[derive(Default)]
+pub struct CollectOpts {
+    /// Stop starting new sessions after this long; files over 20 MiB are left.
+    pub budget: Option<Duration>,
+    /// Leave sessions with a file modified this recently.
+    pub skip_recent: Option<Duration>,
+    /// Only these files (and the other files of their sessions).
+    pub paths: Option<Vec<PathBuf>>,
+    /// Also re-read files that had unrecorded parts in these worktree roots.
+    pub only_roots: Option<Vec<Hash>>,
+    /// Called with (files done, files to read) every 500 files.
+    pub progress: Option<fn(usize, usize)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CollectReport {
+    pub files_scanned: usize,
+    pub sessions_recorded: usize,
+    pub sessions_deleted: usize,
+    pub parts_skipped_no_consent: usize,
+    pub unattributed: usize,
+    pub lines_skipped: u64,
+    /// Detected harnesses whose sessions cannot be read.
+    pub unsupported: Vec<String>,
+    /// Files left for a later collect (budget or size).
+    pub pending: usize,
+    /// Session files that could not be read; tried again next time.
+    pub unreadable: usize,
+    /// Opt-out marker files that could not be read (skipped).
+    pub markers_unreadable: usize,
+}
+
+struct FileState {
+    path: PathBuf,
+    hash: Hash,
+    size: u64,
+    mtime_ns: i64,
+    seen: Option<Seen>,
+}
+
+struct Job<'a> {
+    parser: &'a Parser,
+    /// The name the session's files carry (passed to the parser, never stored).
+    name: String,
+    files: Vec<FileState>,
+    newest: i64,
+}
+
+/// Where a part belongs.
+enum Target {
+    /// A repository: its common directory, the worktree root, whether it
+    /// consents, and whether the `cwd` exists (so Git resolved it).
+    Repo {
+        repo_key: PathBuf,
+        root: PathBuf,
+        consented: bool,
+        existed: bool,
+    },
+    /// An existing directory outside any repository.
+    Elsewhere,
+    /// A removed `cwd` that was recorded, while it existed, under this root,
+    /// which is not the registered worktree containing it now (a nested or
+    /// submodule repository).
+    Gone(Hash),
+    /// Removed and not under a registered worktree, or not a clean absolute path.
+    Unattributed,
+}
+
+/// Resolves part directories to repositories, caching Git answers for one collect.
+struct Resolver<'a> {
+    registry: &'a registry::Registry,
+    roots: HashMap<PathBuf, Option<(PathBuf, PathBuf)>>,
+    modes: HashMap<PathBuf, bool>,
+}
+
+/// An absolute path without `.` or `..` components (records are untrusted).
+fn clean_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|b| *b == b'/')
+            .all(|part| part != b"." && part != b"..")
+}
+
+impl Resolver<'_> {
+    /// Whether the clone consents; an unreadable or invalid mode is no consent.
+    fn consented(&mut self, common: &Path) -> bool {
+        *self.modes.entry(common.to_path_buf()).or_insert_with(|| {
+            matches!(
+                policy::saved_mode(common),
+                Ok(Some(Mode::Graph | Mode::Memory))
+            )
+        })
+    }
+
+    fn attribute(&mut self, cwd: &Path, cwd_roots: &[(Hash, Hash)]) -> Target {
+        if !clean_absolute(cwd) {
+            return Target::Unattributed;
+        }
+        if cwd.is_dir() {
+            let found = match self.roots.get(cwd) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = git::root(cwd)
+                        .and_then(|root| Ok((git::common_dir(&root)?, root)))
+                        .ok();
+                    self.roots.insert(cwd.to_path_buf(), found.clone());
+                    found
+                }
+            };
+            return match found {
+                Some((repo_key, root)) => Target::Repo {
+                    consented: self.consented(&repo_key),
+                    repo_key,
+                    root,
+                    existed: true,
+                },
+                None => Target::Elsewhere,
+            };
+        }
+        let cwd_hash = hash_path(cwd);
+        let recorded = cwd_roots
+            .iter()
+            .find(|(c, _)| *c == cwd_hash)
+            .map(|(_, root)| *root);
+        let best = self
+            .registry
+            .repos
+            .iter()
+            .flat_map(|repo| repo.worktrees.iter().map(move |w| (repo, w)))
+            .filter(|(_, worktree)| cwd.starts_with(worktree))
+            .max_by_key(|(_, worktree)| worktree.components().count())
+            .filter(|(repo, _)| repo.common_dir.is_dir())
+            .map(|(repo, worktree)| (repo.common_dir.clone(), worktree.clone()));
+        match (best, recorded) {
+            (Some((repo_key, root)), recorded)
+                if recorded.is_none_or(|r| r == hash_path(&root)) =>
+            {
+                Target::Repo {
+                    consented: self.consented(&repo_key),
+                    repo_key,
+                    root,
+                    existed: false,
+                }
+            }
+            (_, Some(root)) => Target::Gone(root),
+            _ => Target::Unattributed,
+        }
+    }
+}
+
+fn stat(path: &Path) -> Option<(u64, i64)> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let (size, mtime_ns, _) = state::stat_key(&meta);
+    Some((size, mtime_ns as i64))
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// The sessions to look at: those of the given paths, or every session of
+/// every harness with a parser.
+fn sessions<'a>(
+    parsers: &'a [Parser],
+    paths: Option<&[PathBuf]>,
+) -> Result<Vec<(&'a Parser, String, Vec<PathBuf>)>> {
+    let harnesses = harness::all()?;
+    let roots_of = |name: &str| -> Vec<PathBuf> {
+        harnesses
+            .iter()
+            .filter(|h| h.name == name)
+            .flat_map(|h| h.session_roots.iter())
+            .filter_map(|root| root.canonicalize().ok())
+            .collect()
+    };
+    let mut found = Vec::new();
+    match paths {
+        None => {
+            for parser in parsers {
+                for root in roots_of(parser.harness) {
+                    for (id, files) in (parser.discover)(&root) {
+                        found.push((parser, id, files));
+                    }
+                }
+            }
+        }
+        Some(paths) => {
+            let mut taken = BTreeSet::new();
+            for path in paths {
+                let path = path
+                    .canonicalize()
+                    .with_context(|| format!("cannot find {}", path.display()))?;
+                let parser = parsers
+                    .iter()
+                    .find(|p| roots_of(p.harness).iter().any(|r| path.starts_with(r)))
+                    .or_else(|| parsers.iter().find(|p| (p.recognises)(&path)))
+                    .with_context(|| {
+                        format!(
+                            "{} is not a session file grovekeeper can read",
+                            path.display()
+                        )
+                    })?;
+                let (id, files) = (parser.session_files)(&path).with_context(|| {
+                    format!(
+                        "{} is not a session file grovekeeper can read",
+                        path.display()
+                    )
+                })?;
+                if taken.insert((parser.harness, files.clone())) {
+                    found.push((parser, id, files));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
+    let mut report = CollectReport::default();
+    if !config::load()?.metrics_enabled {
+        return Ok(report);
+    }
+    let parsers = parsers();
+    report.unsupported = harness::all()?
+        .into_iter()
+        .filter(|h| h.home_marker.exists() && !parsers.iter().any(|p| p.harness == h.name))
+        .map(|h| h.name.to_string())
+        .collect();
+    let (markers, markers_unreadable) = optout::load()?;
+    report.markers_unreadable = markers_unreadable;
+    let registry = registry::load()?;
+    let recent_ns = opts
+        .skip_recent
+        .map(|d| now_ns().saturating_sub(d.as_nanos() as i64));
+
+    let mut jobs = Vec::new();
+    for (parser, name, paths) in sessions(&parsers, opts.paths.as_deref())? {
+        let mut files = Vec::new();
+        for path in paths {
+            let Some((size, mtime_ns)) = stat(&path) else {
+                continue;
+            };
+            let path = path.canonicalize().unwrap_or(path);
+            let hash = hash_path(&path);
+            let seen = store.seen(&hash)?;
+            files.push(FileState {
+                path,
+                hash,
+                size,
+                mtime_ns,
+                seen,
+            });
+        }
+        let wanted = files.iter().any(|file| match &file.seen {
+            None => true,
+            Some(seen) => {
+                seen.size != file.size
+                    || seen.mtime_ns != file.mtime_ns
+                    || seen.parser_version != parser.version
+                    || opts.only_roots.as_ref().is_some_and(|roots| {
+                        seen.unconsented_roots.iter().any(|r| roots.contains(r))
+                    })
+            }
+        });
+        let newest = files.iter().map(|f| f.mtime_ns).max().unwrap_or(0);
+        if !wanted || recent_ns.is_some_and(|limit| newest > limit) {
+            continue;
+        }
+        jobs.push(Job {
+            parser,
+            name,
+            files,
+            newest,
+        });
+    }
+    jobs.sort_by_key(|job| job.newest);
+
+    let total: usize = jobs.iter().map(|job| job.files.len()).sum();
+    let started = Instant::now();
+    let mut resolver = Resolver {
+        registry: &registry,
+        roots: HashMap::new(),
+        modes: HashMap::new(),
+    };
+    let mut done = 0;
+    let mut next_progress = PROGRESS_EVERY;
+    for (index, job) in jobs.iter().enumerate() {
+        if opts
+            .budget
+            .is_some_and(|budget| started.elapsed() >= budget)
+        {
+            report.pending += jobs[index..].iter().map(|j| j.files.len()).sum::<usize>();
+            break;
+        }
+        if opts.budget.is_some() && job.files.iter().map(|f| f.size).sum::<u64>() > LARGE_FILE {
+            report.pending += job.files.len();
+            continue;
+        }
+        let paths: Vec<PathBuf> = job.files.iter().map(|f| f.path.clone()).collect();
+        let Ok(parsed) = (job.parser.parse)(&job.name, &paths) else {
+            // Unreadable now (removed or replaced mid-collect): try again next time.
+            report.unreadable += job.files.len();
+            continue;
+        };
+        report.files_scanned += job.files.len();
+        report.lines_skipped += parsed.lines_skipped;
+        record(store, job, parsed, &mut resolver, &markers, &mut report)?;
+        done += job.files.len();
+        if let Some(progress) = opts.progress
+            && done >= next_progress
+        {
+            progress(done, total);
+            next_progress = (done / PROGRESS_EVERY + 1) * PROGRESS_EVERY;
+        }
+    }
+
+    // Markers written after a session was recorded delete it now.
+    let sessions = store.sessions()?;
+    report.sessions_deleted += store.transaction(|store| {
+        let mut deleted = 0;
+        for session in &sessions {
+            if markers.iter().any(|m| {
+                m.matches(
+                    &session.id,
+                    &session.root_hashes,
+                    session.started,
+                    session.ended,
+                )
+            }) {
+                deleted += store.delete_session(&session.harness, &session.id)?;
+            }
+        }
+        Ok(deleted)
+    })?;
+    let mut last = serde_json::to_value(&report)?;
+    last["at"] = optout::now().into();
+    store.set_meta("last_collect", &last.to_string())?;
+    Ok(report)
+}
+
+/// One line on stderr when opt-out markers could not be read.
+pub fn warn_unreadable_markers(report: &CollectReport) {
+    if report.markers_unreadable > 0 {
+        eprintln!(
+            "warning: {} opt-out marker file(s) could not be read and were ignored",
+            report.markers_unreadable
+        );
+    }
+}
+
+/// Every ancestor of a clean absolute path, itself included.
+fn ancestors(path: &Path) -> impl Iterator<Item = Hash> + '_ {
+    path.ancestors().map(hash_path)
+}
+
+/// Merge one parsed session's parts per repository and store what may be stored.
+fn record(
+    store: &mut Store,
+    job: &Job,
+    parsed: ParseResult,
+    resolver: &mut Resolver,
+    markers: &[optout::Marker],
+    report: &mut CollectReport,
+) -> Result<()> {
+    let mut old_roots = Vec::new();
+    let mut old_cwd_roots: Vec<(Hash, Hash)> = Vec::new();
+    for seen in job.files.iter().filter_map(|f| f.seen.as_ref()) {
+        old_roots.extend_from_slice(&seen.unconsented_roots);
+        old_cwd_roots.extend_from_slice(&seen.cwd_roots);
+    }
+
+    let mut merged: BTreeMap<PathBuf, (Session, u64)> = BTreeMap::new();
+    let mut all_roots = Vec::new();
+    let mut recorded_roots = Vec::new();
+    let mut unconsented_roots = Vec::new();
+    let mut observed: Vec<(Hash, Hash)> = Vec::new();
+    let opted_out = parsed.parts.iter().any(|p| p.opted_out);
+    let span = (
+        parsed.parts.iter().map(|p| p.started).min().unwrap_or(0),
+        parsed.parts.iter().map(|p| p.ended).max().unwrap_or(0),
+    );
+    for part in &parsed.parts {
+        let cwd_hash = hash_path(&part.cwd);
+        match resolver.attribute(&part.cwd, &old_cwd_roots) {
+            Target::Repo {
+                repo_key,
+                root,
+                consented,
+                existed,
+            } => {
+                let root_hash = hash_path(&root);
+                all_roots.push(root_hash);
+                if existed {
+                    observed.push((cwd_hash, root_hash));
+                }
+                if !consented {
+                    report.parts_skipped_no_consent += 1;
+                    unconsented_roots.push(root_hash);
+                    continue;
+                }
+                recorded_roots.push(root_hash);
+                let entry = merged.entry(repo_key.clone()).or_insert_with(|| {
+                    (
+                        Session {
+                            harness: part.harness.to_string(),
+                            id: parsed.id.clone(),
+                            repo_key: repo_key.to_string_lossy().into_owned(),
+                            worktree: root.to_string_lossy().into_owned(),
+                            started: part.started,
+                            ended: part.ended,
+                            before_tracking: true,
+                            ..Session::default()
+                        },
+                        0,
+                    )
+                });
+                merge(entry, part, root_hash);
+            }
+            Target::Elsewhere => {
+                report.parts_skipped_no_consent += 1;
+                all_roots.push(cwd_hash);
+                unconsented_roots.push(cwd_hash);
+                observed.push((cwd_hash, cwd_hash));
+            }
+            Target::Gone(root) => {
+                report.parts_skipped_no_consent += 1;
+                all_roots.push(root);
+                unconsented_roots.push(root);
+            }
+            Target::Unattributed => {
+                report.unattributed += 1;
+                if clean_absolute(&part.cwd) {
+                    // Enabling any worktree that contains it reads the file again.
+                    all_roots.extend(ancestors(&part.cwd));
+                    unconsented_roots.extend(ancestors(&part.cwd));
+                }
+            }
+        }
+    }
+    let opted_out = opted_out
+        || markers
+            .iter()
+            .any(|m| m.matches(&parsed.id, &all_roots, span.0, span.1));
+
+    let mut roots = old_roots;
+    roots.extend(unconsented_roots);
+    roots.retain(|r| !recorded_roots.contains(r));
+    dedup(&mut roots);
+    // The latest observation of each `cwd` wins.
+    let mut cwd_roots = observed;
+    for pair in old_cwd_roots {
+        if !cwd_roots.iter().any(|(c, _)| *c == pair.0) {
+            cwd_roots.push(pair);
+        }
+    }
+
+    let harness = job.parser.harness;
+    let file_hashes: Vec<Hash> = job.files.iter().map(|f| f.hash).collect();
+    store.transaction(|store| {
+        for file in &job.files {
+            store.set_seen(
+                &file.hash,
+                &Seen {
+                    size: file.size,
+                    mtime_ns: file.mtime_ns,
+                    parser_version: job.parser.version,
+                    unconsented_roots: roots.clone(),
+                    cwd_roots: cwd_roots.clone(),
+                },
+            )?;
+        }
+        // Rows these files produced under an id the parser no longer gives them
+        // go first, so an opt-out also removes them.
+        store.delete_other_ids(harness, &parsed.id, &file_hashes)?;
+        if opted_out {
+            report.sessions_deleted += store.delete_session(harness, &parsed.id)?;
+            return Ok(());
+        }
+        for (session, _) in merged.values() {
+            store.upsert_session(session, &file_hashes)?;
+            report.sessions_recorded += 1;
+        }
+        Ok(())
+    })
+}
+
+fn dedup(list: &mut Vec<Hash>) {
+    let mut seen = BTreeSet::new();
+    list.retain(|item| seen.insert(*item));
+}
+
+/// Add a part to its repository's session; the part with most turns names the
+/// model and effort, the latest part the branch.
+fn merge((session, best_turns): &mut (Session, u64), part: &SessionPart, root_hash: Hash) {
+    session.started = session.started.min(part.started);
+    session.ended = session.ended.max(part.ended);
+    session.tokens_in += part.tokens_in;
+    session.tokens_out += part.tokens_out;
+    session.tokens_cache += part.tokens_cache;
+    session.turns += part.turns;
+    session.tool_calls += part.tool_calls.len() as u64;
+    session.tool_errors += part.tool_calls.iter().filter(|c| c.failed).count() as u64;
+    if part.turns >= *best_turns && part.model.is_some() {
+        *best_turns = part.turns;
+        session.model = part.model.clone();
+        session.effort = part.effort.clone();
+    }
+    if part.branch.is_some() {
+        session.branch = part.branch.clone();
+    }
+    let mut exts: BTreeSet<String> = session.edited_exts.drain(..).collect();
+    exts.extend(part.edited_exts.iter().cloned());
+    session.edited_exts = exts.into_iter().collect();
+    if !session.root_hashes.contains(&root_hash) {
+        session.root_hashes.push(root_hash);
+    }
+}
+
+/// The repository key for a user-given path: its common Git directory when the
+/// path is in a repository, else a recorded worktree or repository path equal to it.
+fn repo_key_for(store: &Store, path: &Path) -> Result<Option<String>> {
+    if let Ok(root) = git::root(path) {
+        return Ok(Some(git::common_dir(&root)?.to_string_lossy().into_owned()));
+    }
+    let absolute = std::path::absolute(path)?;
+    let wanted = absolute.to_string_lossy();
+    Ok(store
+        .worktrees()?
+        .into_iter()
+        .find(|(key, worktree)| *key == wanted || *worktree == wanted)
+        .map(|(key, _)| key))
+}
+
+/// Delete what was recorded for one repository, or for all. Returns the session rows deleted.
+pub fn forget(store: &mut Store, repo: Option<&Path>) -> Result<usize> {
+    let keys = match repo {
+        Some(path) => match repo_key_for(store, path)? {
+            Some(key) => vec![key],
+            None => bail!("nothing is recorded for {}", path.display()),
+        },
+        None => store.repo_keys()?,
+    };
+    store.transaction(|store| {
+        let mut deleted = 0;
+        for key in &keys {
+            deleted += store.delete_repo(key)?;
+        }
+        Ok(deleted)
+    })
+}
+
+#[derive(Default)]
+pub struct SummaryFilter {
+    pub repo: Option<PathBuf>,
+    pub harness: Option<String>,
+    /// Unix seconds; sessions that started earlier are left out.
+    pub since: Option<i64>,
+}
+
+/// Parse `YYYY-MM-DD` as midnight UTC in Unix seconds.
+pub fn parse_date(text: &str) -> Result<i64> {
+    let date = crate::memory::note::parse_date(text)
+        .with_context(|| format!("{text}: expected a date like 2026-12-31"))?;
+    Ok(date.midnight().assume_utc().unix_timestamp())
+}
+
+fn median(mut values: Vec<u64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid] as f64
+    } else {
+        (values[mid - 1] + values[mid]) as f64 / 2.0
+    }
+}
+
+pub fn summary(store: &Store, filter: &SummaryFilter) -> Result<serde_json::Value> {
+    let repo_key = match &filter.repo {
+        Some(path) => Some(
+            repo_key_for(store, path)?
+                .with_context(|| format!("nothing is recorded for {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let sessions: Vec<Session> = store
+        .sessions()?
+        .into_iter()
+        .filter(|s| repo_key.as_ref().is_none_or(|key| s.repo_key == *key))
+        .filter(|s| filter.harness.as_ref().is_none_or(|h| s.harness == *h))
+        .filter(|s| filter.since.is_none_or(|since| s.started >= since))
+        .collect();
+    let mut by_harness: BTreeMap<&str, Vec<&Session>> = BTreeMap::new();
+    for session in &sessions {
+        by_harness
+            .entry(&session.harness)
+            .or_default()
+            .push(session);
+    }
+    type Metric = fn(&Session) -> u64;
+    let metrics: [(&str, Metric); 7] = [
+        ("tokens_in", |s| s.tokens_in),
+        ("tokens_out", |s| s.tokens_out),
+        ("tokens_cache", |s| s.tokens_cache),
+        ("tokens", |s| s.tokens_in + s.tokens_out + s.tokens_cache),
+        ("turns", |s| s.turns),
+        ("tool_calls", |s| s.tool_calls),
+        ("tool_errors", |s| s.tool_errors),
+    ];
+    let mut harnesses = serde_json::Map::new();
+    for (name, list) in by_harness {
+        let mut totals = serde_json::Map::new();
+        let mut medians = serde_json::Map::new();
+        for (metric, get) in metrics {
+            totals.insert(
+                metric.into(),
+                list.iter().map(|s| get(s)).sum::<u64>().into(),
+            );
+            medians.insert(
+                metric.into(),
+                median(list.iter().map(|s| get(s)).collect()).into(),
+            );
+        }
+        harnesses.insert(
+            name.into(),
+            serde_json::json!({ "sessions": list.len(), "totals": totals, "medians": medians }),
+        );
+    }
+    let last_collect = match store.meta("last_collect")? {
+        Some(text) => serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        None => serde_json::Value::Null,
+    };
+    Ok(serde_json::json!({
+        "sessions": sessions.len(),
+        "harnesses": harnesses,
+        "last_collect": last_collect,
+        "list": sessions,
+    }))
+}

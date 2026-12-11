@@ -1,5 +1,6 @@
 //! Enabling and disabling a repository.
 
+use crate::metrics::{self, CollectOpts, store::Store};
 use crate::policy::{GENERAL_MEMORY_KEY, MODE_KEY, Mode};
 use crate::{config, git, hooks, registry};
 use anyhow::Result;
@@ -122,8 +123,9 @@ pub fn set(path: &Path, mode: Mode, hooks: bool, backfill: bool) -> Result<Enabl
             if hooks {
                 lines.push(hooks::install(&root)?);
             }
-            // The metrics backfill (Task 12) runs here when `backfill` is set.
-            let _ = backfill;
+            if backfill && config.metrics_enabled {
+                lines.push(backfill_metrics(&common)?);
+            }
         }
         Mode::Unconfigured => unreachable!("rejected above"),
     }
@@ -132,6 +134,36 @@ pub fn set(path: &Path, mode: Mode, hooks: bool, backfill: bool) -> Result<Enabl
         worktree_root: root,
         message: lines.join("\n"),
     })
+}
+
+/// Import the repository's past sessions: read every session file not read
+/// before, and again those that had unrecorded parts in its worktrees.
+fn backfill_metrics(common: &Path) -> Result<String> {
+    let roots = registry::load()?
+        .find(common)
+        .map(|repo| {
+            repo.worktrees
+                .iter()
+                .map(|w| metrics::hash_path(w))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut store = Store::open()?;
+    let report = metrics::collect(
+        &mut store,
+        CollectOpts {
+            only_roots: Some(roots),
+            progress: Some(|done, total| {
+                eprintln!("metrics: {done} of {total} session files read")
+            }),
+            ..CollectOpts::default()
+        },
+    )?;
+    metrics::warn_unreadable_markers(&report);
+    Ok(format!(
+        "Past sessions imported: {} recorded from {} session files read.",
+        report.sessions_recorded, report.files_scanned
+    ))
 }
 
 pub fn general_memory(path: &Path, on: bool) -> Result<()> {

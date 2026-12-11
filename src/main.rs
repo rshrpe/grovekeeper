@@ -119,6 +119,11 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
+    /// Session metrics recorded for enabled repositories.
+    Metrics {
+        #[command(subcommand)]
+        action: MetricsAction,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -145,6 +150,33 @@ enum DebugAction {
     Node { path: PathBuf, id: String },
     /// Print the stored analysis (communities, hub nodes, import cycles) as JSON.
     Analysis { path: Option<PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum MetricsAction {
+    /// Read new and changed session files and record what enabled repositories allow.
+    Collect {
+        /// Only these session files (with the other files of their sessions).
+        #[arg(long = "path", value_name = "FILE")]
+        paths: Vec<PathBuf>,
+    },
+    /// Recorded sessions with totals and medians per harness.
+    Summary {
+        /// Only this repository.
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Only this harness.
+        #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(grovekeeper::harness::NAMES))]
+        harness: Option<String>,
+        /// Only sessions started on or after this date (YYYY-MM-DD, UTC).
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Delete recorded metrics: of one repository, or all.
+    Forget {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -302,11 +334,50 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
             )?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Command::Metrics { action } => metrics(action)?,
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
     }
     Ok(0)
+}
+
+fn metrics(action: MetricsAction) -> anyhow::Result<()> {
+    use grovekeeper::metrics;
+    let mut store = metrics::store::Store::open()?;
+    let value = match action {
+        MetricsAction::Collect { paths } => {
+            let opts = metrics::CollectOpts {
+                paths: (!paths.is_empty()).then_some(paths),
+                ..metrics::CollectOpts::default()
+            };
+            let report = metrics::collect(&mut store, opts)?;
+            metrics::warn_unreadable_markers(&report);
+            serde_json::to_value(report)?
+        }
+        MetricsAction::Summary {
+            repo,
+            harness,
+            since,
+        } => {
+            let filter = metrics::SummaryFilter {
+                repo,
+                harness,
+                since: since.as_deref().map(metrics::parse_date).transpose()?,
+            };
+            metrics::summary(&store, &filter)?
+        }
+        MetricsAction::Forget { repo } => {
+            let deleted = metrics::forget(&mut store, repo.as_deref())?;
+            serde_json::json!({
+                "sessions_deleted": deleted,
+                "note": "sessions in a repository that is still enabled are imported again when \
+                         their files change; run `grovekeeper enable off` first to stop recording",
+            })
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
 }
 
 /// Run a graph tool and print its answer.

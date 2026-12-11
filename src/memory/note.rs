@@ -63,7 +63,7 @@ pub fn iso_date(value: &Value, name: &str) -> Result<time::Date> {
         .ok_or_else(|| fail(format!("{name} must be a date (YYYY-MM-DD)")))
 }
 
-fn parse_date(s: &str) -> Option<time::Date> {
+pub fn parse_date(s: &str) -> Option<time::Date> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
