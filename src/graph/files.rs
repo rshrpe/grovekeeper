@@ -5,7 +5,6 @@ use crate::git;
 use anyhow::{Result, bail};
 use ignore::gitignore::GitignoreBuilder;
 use std::collections::BTreeSet;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,7 +52,7 @@ pub fn enumerate(root: &Path) -> Result<Vec<SourceFile>> {
         }) {
             continue;
         }
-        let path = root.join(Path::new(std::ffi::OsStr::from_bytes(raw)));
+        let path = root.join(rel);
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }

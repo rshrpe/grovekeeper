@@ -1,9 +1,9 @@
 //! Grovekeeper's own directories and atomic file writes.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,6 +55,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     } else {
         path.to_path_buf()
     };
+    replace(&target, bytes, durable)
+}
+
+/// Like `write_atomic`, but a symlink at `path` is replaced, never followed.
+pub fn write_atomic_nofollow(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
+    replace(path, bytes, durable)
+}
+
+fn replace(target: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let dir = target.parent().context("path has no parent directory")?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -74,7 +83,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
         if durable {
             file.sync_all()?;
         }
-        fs::rename(&temp, &target)?;
+        fs::rename(&temp, target)?;
         if durable {
             fs::File::open(dir)?.sync_all()?;
         }
@@ -84,4 +93,68 @@ pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result.with_context(|| format!("cannot write {}", target.display()))
+}
+
+/// `path` as a real directory (`0700`), created if missing (its parent must
+/// exist). A symlink or anything else in its place is refused.
+pub fn private_real_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => bail!(
+            "{} is not a directory (a link or file is in its place)",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .with_context(|| format!("cannot create {}", path.display()))?;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot protect {}", path.display()))
+}
+
+/// Open a regular file without following a final symlink and without blocking
+/// on a FIFO; `create` makes it (`0600`) when missing, for writing.
+pub fn open_regular(path: &Path, create: bool) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    if create {
+        options.write(true).create(true).truncate(false).mode(0o600);
+    } else {
+        options.read(true);
+    }
+    let file = options
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// The whole of a regular file (no symlink followed), or `None` past `limit` bytes.
+pub fn read_regular(path: &Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = open_regular(path, false)?;
+    if file.metadata()?.len() > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::take(file, limit + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// Size, modification time (ns since the epoch) and inode: what a freshness check compares.
+pub fn stat_key(meta: &fs::Metadata) -> (u64, i128, u64) {
+    (
+        meta.len(),
+        meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+        meta.ino(),
+    )
 }

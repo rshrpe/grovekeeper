@@ -58,7 +58,7 @@ pub struct FileFacts {
     pub lang: Lang,
     pub symbols: Vec<Symbol>,
     pub refs: Vec<Ref>,
-    /// `too_large`, `timeout` or `parse_error`.
+    /// `too_large`, `timeout` or `parse_error` (`unreadable` is set by the build, never cached).
     pub error: Option<String>,
 }
 

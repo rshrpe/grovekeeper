@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use grovekeeper::policy::{Denied, Mode, SessionMode};
+use grovekeeper::policy::{self, Denied, Mode, SessionMode};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -52,6 +52,20 @@ enum Command {
         #[command(subcommand)]
         action: DebugAction,
     },
+    /// Report whether the worktree's graph is fresh, stale or missing (exit 0, 3, 4).
+    Status {
+        path: Option<PathBuf>,
+        /// Treat this one operation as permitted.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Bring the worktree's graph up to date (exit 0 fresh, 3 stale, 4 missing).
+    Ensure {
+        path: Option<PathBuf>,
+        /// Treat this one operation as permitted.
+        #[arg(long)]
+        once: bool,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -63,6 +77,8 @@ enum Command {
 enum DebugAction {
     /// Print the extracted facts of one source file as JSON.
     Facts { file: PathBuf },
+    /// Print one node of the stored graph with its edges.
+    Node { path: PathBuf, id: String },
 }
 
 #[derive(Subcommand)]
@@ -84,7 +100,8 @@ enum Switch {
     Off,
 }
 
-fn run(cli: Cli) -> anyhow::Result<()> {
+/// The exit code on success.
+fn run(cli: Cli) -> anyhow::Result<u8> {
     match cli.command {
         Command::Config => {
             let config = grovekeeper::config::load()?;
@@ -130,11 +147,48 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let facts = grovekeeper::graph::lang::extract(lang, &std::fs::read(&file)?);
             println!("{}", serde_json::to_string_pretty(&facts)?);
         }
+        Command::Debug {
+            action: DebugAction::Node { path, id },
+        } => {
+            let policy = policy::require_graph(&path, SessionMode::Default, false)?;
+            grovekeeper::graph::store::check_untracked(&policy.worktree_root)?;
+            let stored = grovekeeper::graph::store::load(&policy.worktree_root)
+                .ok_or_else(|| anyhow::anyhow!("no graph; run grovekeeper ensure"))?;
+            let graph = &stored.graph;
+            let node = graph
+                .nodes
+                .iter()
+                .find(|n| n.id == id)
+                .ok_or_else(|| anyhow::anyhow!("no node {id}"))?;
+            let edges = |pick: &dyn Fn(&grovekeeper::graph::Edge) -> Option<&String>| {
+                graph
+                    .edges
+                    .iter()
+                    .filter_map(|e| pick(e).map(|other| serde_json::json!([e.kind, other])))
+                    .collect::<Vec<_>>()
+            };
+            let out = edges(&|e| (e.from == id).then_some(&e.to));
+            let incoming = edges(&|e| (e.to == id).then_some(&e.from));
+            let report = serde_json::json!({ "node": node, "out": out, "in": incoming });
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Status { path, once } => {
+            let policy = policy::require_graph(&path_or_cwd(path), SessionMode::Default, once)?;
+            let status = grovekeeper::graph::status(&policy.worktree_root)?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+            return Ok(status.state.exit_code());
+        }
+        Command::Ensure { path, once } => {
+            let policy = policy::require_graph(&path_or_cwd(path), SessionMode::Default, once)?;
+            let report = grovekeeper::graph::ensure(&policy.worktree_root, None)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(report.state.exit_code());
+        }
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 fn path_or_cwd(path: Option<PathBuf>) -> PathBuf {
@@ -143,7 +197,7 @@ fn path_or_cwd(path: Option<PathBuf>) -> PathBuf {
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             let denied = error.downcast_ref::<Denied>().is_some();
             let kind = if denied { "denied" } else { "error" };

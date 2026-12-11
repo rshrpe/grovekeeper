@@ -5,8 +5,6 @@ use crate::{git, state};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -71,12 +69,7 @@ pub fn load() -> Result<Registry> {
 /// The file is only rewritten when `change` altered the registry.
 pub fn update<T>(change: impl FnOnce(&mut Registry) -> T) -> Result<T> {
     let path = file()?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(path.with_file_name("repos.lock"))
+    let lock = state::open_regular(&path.with_file_name("repos.lock"), true)
         .context("cannot open the registry lock")?;
     lock.lock().context("cannot lock the registry")?;
     let before = read(&path)?;
