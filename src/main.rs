@@ -46,11 +46,23 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+    /// Developer diagnostics.
+    #[command(hide = true)]
+    Debug {
+        #[command(subcommand)]
+        action: DebugAction,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
         path: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum DebugAction {
+    /// Print the extracted facts of one source file as JSON.
+    Facts { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -108,6 +120,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::HookDispatch { state, hook, args } => {
             std::process::exit(grovekeeper::hooks::dispatch(&state, &hook, &args));
+        }
+        Command::Debug {
+            action: DebugAction::Facts { file },
+        } => {
+            let name = file.to_string_lossy();
+            let lang = grovekeeper::graph::lang::from_path(&name)
+                .ok_or_else(|| anyhow::anyhow!("unsupported file type"))?;
+            let facts = grovekeeper::graph::lang::extract(lang, &std::fs::read(&file)?);
+            println!("{}", serde_json::to_string_pretty(&facts)?);
         }
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;

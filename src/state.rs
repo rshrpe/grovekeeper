@@ -24,7 +24,7 @@ pub fn home() -> Result<PathBuf> {
 
 /// Create `path` (parents with default mode) and make the final directory `0700`,
 /// even when it already existed.
-fn private_dir(path: PathBuf) -> Result<PathBuf> {
+pub fn private_dir(path: PathBuf) -> Result<PathBuf> {
     let made = || -> std::io::Result<()> {
         fs::create_dir_all(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
