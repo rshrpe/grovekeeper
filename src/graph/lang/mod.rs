@@ -4,6 +4,7 @@ mod c;
 mod java;
 mod python;
 mod rust;
+mod ts;
 
 use super::facts::{FileFacts, Ref, RefKind, Symbol, SymbolKind};
 use serde::{Deserialize, Serialize};
@@ -83,8 +84,10 @@ fn grammar(lang: Lang) -> Option<Language> {
         Lang::Java => Some(tree_sitter_java::LANGUAGE.into()),
         Lang::C => Some(tree_sitter_c::LANGUAGE.into()),
         Lang::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
-        // Grammars for the other languages arrive with their extractors.
-        _ => None,
+        Lang::TypeScript => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        Lang::Tsx => Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        Lang::JavaScript => Some(tree_sitter_javascript::LANGUAGE.into()),
+        Lang::Astro => None,
     }
 }
 
@@ -129,7 +132,10 @@ fn extract_text(lang: Lang, text: &str) -> FileFacts {
         Lang::Java => java::extract(&tree, text.as_bytes()),
         Lang::C => c::extract(&tree, text.as_bytes()),
         Lang::Rust => rust::extract(&tree, text.as_bytes()),
-        _ => FileFacts::empty(lang),
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+            ts::extract(lang, &tree, text.as_bytes())
+        }
+        Lang::Astro => FileFacts::empty(lang),
     };
     if tree.root_node().has_error() && facts.error.is_none() {
         facts.error = Some("parse_error".to_string());
@@ -265,10 +271,31 @@ fn astro_segments(text: &str) -> Vec<(&str, u32)> {
     let mut at = rest_start;
     while let Some(found) = lower[at..].find("<script") {
         let tag = at + found;
+        // A name that merely starts with "script" is not a script tag.
+        let named = lower[tag + 7..].chars().next();
+        if named.is_some_and(|c| !c.is_whitespace() && c != '>' && c != '/') {
+            at = tag + 7;
+            continue;
+        }
         let Some(close) = lower[tag..].find('>') else {
             break;
         };
         let body_start = tag + close + 1;
+        let attributes = &lower[tag + 7..tag + close];
+        let has_src = attributes
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .any(|a| a == "src" || a.starts_with("src="));
+        if attributes.trim_end().ends_with('/') || has_src {
+            // No inline body: a self-closing tag or an external script. Skip a paired `</script>`.
+            at = body_start;
+            if !attributes.trim_end().ends_with('/')
+                && let Some(end) = lower[at..].find("</script")
+                && lower[at..at + end].trim().is_empty()
+            {
+                at += end;
+            }
+            continue;
+        }
         let body_end = lower[body_start..]
             .find("</script")
             .map_or(text.len(), |i| body_start + i);
