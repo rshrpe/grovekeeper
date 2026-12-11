@@ -1,4 +1,5 @@
 pub mod config;
+pub mod doctor;
 pub mod enable;
 pub mod errors;
 pub mod git;

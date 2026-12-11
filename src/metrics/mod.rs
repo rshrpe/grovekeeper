@@ -400,6 +400,14 @@ pub struct CollectReport {
     pub setup_files_skipped: usize,
     /// Opt-out marker files that could not be read (skipped).
     pub markers_unreadable: usize,
+    /// `unattributed` and `lines_skipped` of each harness that had any.
+    pub by_harness: BTreeMap<String, HarnessCounts>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HarnessCounts {
+    pub unattributed: usize,
+    pub lines_skipped: u64,
 }
 
 struct FileState {
@@ -693,6 +701,10 @@ pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
         };
         report.files_scanned += job.files.len();
         report.lines_skipped += parsed.lines_skipped;
+        if parsed.lines_skipped > 0 {
+            let counts = report.by_harness.entry(job.parser.harness.into());
+            counts.or_default().lines_skipped += parsed.lines_skipped;
+        }
         record(store, job, parsed, &mut resolver, &markers, &mut report)?;
         done += job.files.len();
         if let Some(progress) = opts.progress
@@ -824,6 +836,8 @@ fn record(
             }
             Target::Unattributed => {
                 report.unattributed += 1;
+                let counts = report.by_harness.entry(part.harness.into());
+                counts.or_default().unattributed += 1;
                 if clean_absolute(&part.cwd) {
                     // Enabling any worktree that contains it reads the file again.
                     all_roots.extend(ancestors(&part.cwd));

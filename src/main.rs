@@ -163,6 +163,22 @@ enum Command {
         #[arg(long)]
         no_metrics: bool,
     },
+    /// Undo `install`: restore the harness files it changed (or remove only
+    /// grovekeeper's entries from them), remove the Git hooks of every
+    /// registered repository and the skill.
+    Uninstall {
+        /// Also turn grovekeeper off everywhere and delete its state and data
+        /// (never the memory vault).
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Report how grovekeeper is set up here and what looks wrong; changes nothing.
+    Doctor {
+        path: Option<PathBuf>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
@@ -427,6 +443,15 @@ fn run(cli: Cli, started: std::time::Instant) -> anyhow::Result<u8> {
             nudge,
             no_metrics,
         })?,
+        Command::Uninstall { purge } => grovekeeper::install::uninstall(purge)?,
+        Command::Doctor { path, json } => {
+            let report = grovekeeper::doctor::report(&path_or_cwd(path));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                grovekeeper::doctor::print(&report);
+            }
+        }
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }

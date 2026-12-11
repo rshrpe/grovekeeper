@@ -182,10 +182,7 @@ pub fn disable_all() -> Result<()> {
     for repo in registry::load()?.repos {
         let common = repo.common_dir.clone();
         let result = (|| -> Result<()> {
-            let root = repo.worktrees.iter().find(|worktree| {
-                worktree.is_dir() && git::common_dir(worktree).is_ok_and(|found| found == common)
-            });
-            retire(root.map(PathBuf::as_path), &common)?;
+            retire(repo.live_worktree(), &common)?;
             if common.join("config").is_file() {
                 for (key, _) in git::config_entries(&common, r"^grovekeeper\.")? {
                     git::config_write(&common, &key, None)?;

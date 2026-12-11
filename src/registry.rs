@@ -20,6 +20,19 @@ pub struct Registry {
     pub repos: Vec<Repo>,
 }
 
+impl Repo {
+    /// A recorded worktree that still exists and still belongs to this repository.
+    pub fn live_worktree(&self) -> Option<&Path> {
+        self.worktrees
+            .iter()
+            .find(|worktree| {
+                worktree.is_dir()
+                    && git::common_dir(worktree).is_ok_and(|found| found == self.common_dir)
+            })
+            .map(PathBuf::as_path)
+    }
+}
+
 impl Registry {
     pub fn find(&self, common_dir: &Path) -> Option<&Repo> {
         self.repos.iter().find(|repo| repo.common_dir == common_dir)
@@ -49,8 +62,9 @@ impl Registry {
     }
 }
 
-fn file() -> Result<PathBuf> {
-    Ok(state::state_dir()?.join("repos.json"))
+/// `<state>/repos.json`; creates nothing.
+fn path() -> Result<PathBuf> {
+    Ok(state::state_path()?.join("repos.json"))
 }
 
 fn read(path: &Path) -> Result<Registry> {
@@ -62,8 +76,9 @@ fn read(path: &Path) -> Result<Registry> {
     }
 }
 
+/// The registry as saved; creates nothing (doctor and uninstall read it).
 pub fn load() -> Result<Registry> {
-    read(&file()?)
+    read(&path()?)
 }
 
 /// Apply `change` under an exclusive lock and write the result atomically.
@@ -77,7 +92,8 @@ pub fn update_within<T>(
     wait: Option<Duration>,
     change: impl FnOnce(&mut Registry) -> T,
 ) -> Result<Option<T>> {
-    let path = file()?;
+    state::state_dir()?;
+    let path = path()?;
     let lock = state::open_regular(&path.with_file_name("repos.lock"), true)
         .context("cannot open the registry lock")?;
     match wait {
@@ -102,24 +118,30 @@ pub fn update_within<T>(
 }
 
 /// Add the worktree containing `root` to its repository's entry, if that
-/// repository is enabled.
+/// repository is enabled. Nothing is locked or created when it is not
+/// registered or the worktree is already known.
 pub fn touch(root: &Path) -> Result<()> {
-    let common = git::common_dir(root)?;
-    let root = root.to_path_buf();
-    update(|registry| {
-        if registry.find(&common).is_some() {
-            registry.entry(&common).worktrees.insert(root);
-        }
-    })
+    touch_within_opt(root, None)
 }
 
 /// `touch` for a hook: skipped (not an error) when the registry stays locked for `wait`.
 pub fn touch_within(root: &Path, wait: Duration) -> Result<()> {
+    touch_within_opt(root, Some(wait))
+}
+
+fn touch_within_opt(root: &Path, wait: Option<Duration>) -> Result<()> {
     let common = git::common_dir(root)?;
-    let root = root.to_path_buf();
-    update_within(Some(wait), |registry| {
-        if registry.find(&common).is_some() {
-            registry.entry(&common).worktrees.insert(root);
+    let wanted = |registry: &Registry| {
+        registry
+            .find(&common)
+            .is_some_and(|repo| !repo.worktrees.contains(root))
+    };
+    if !wanted(&load()?) {
+        return Ok(());
+    }
+    update_within(wait, |registry| {
+        if wanted(registry) {
+            registry.entry(&common).worktrees.insert(root.to_path_buf());
         }
     })?;
     Ok(())

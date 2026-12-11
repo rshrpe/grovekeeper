@@ -248,6 +248,34 @@ pub fn is_busy(error: &anyhow::Error) -> bool {
     })
 }
 
+/// An existing database's schema version and the last collect's report (JSON).
+pub type Found = (i32, Option<String>);
+
+/// For `doctor`, without creating or migrating anything: the database path, and
+/// what it holds when it exists.
+pub fn inspect() -> Result<(PathBuf, Option<Found>)> {
+    let path = state::state_path()?.join("metrics").join("metrics.sqlite");
+    if !path.is_file() {
+        return Ok((path, None));
+    }
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("cannot open the metrics database {}", path.display()))?;
+    // A collect holding the write lock is waited for briefly; then `is_busy`.
+    conn.busy_timeout(Duration::from_millis(250))?;
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let last = if version >= 1 {
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = 'last_collect'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    Ok((path, Some((version, last))))
+}
+
 impl Store {
     pub fn open() -> Result<Store> {
         Store::open_at(&path()?)

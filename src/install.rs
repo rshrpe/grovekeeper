@@ -8,11 +8,15 @@
 //! JSON keeps its key order and indentation, TOML its formatting and comments.
 //! `<state>/install/manifest.json` remembers, per file install changed, the
 //! file as it was before the first change and the hash of the last write, so
-//! uninstall can restore files nobody else changed since. Install never collects
-//! metrics.
+//! uninstall can restore files nobody else changed since, and the directories
+//! it created. Install never collects metrics.
+//!
+//! `grovekeeper uninstall` undoes all of it: each recorded file is restored
+//! byte-for-byte when nobody changed it since install's last write, otherwise
+//! only grovekeeper's block, server entry and hook handlers are removed.
 
 use crate::harness::{self, Harness};
-use crate::{config, hooks, state};
+use crate::{config, enable, hooks, registry, state};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -24,7 +28,7 @@ use std::process::{Command, Stdio};
 pub const START: &str = "<!-- grovekeeper:start -->";
 pub const END: &str = "<!-- grovekeeper:end -->";
 const TITLE: &str = "Grovekeeper";
-const SERVER: &str = "grovekeeper";
+pub(crate) const SERVER: &str = "grovekeeper";
 const SKILL: &str = include_str!("../assets/skill/SKILL.md");
 const INSTRUCTIONS: &str = include_str!("../assets/instructions.md");
 /// Room for a full content check or rebuild of a large checkout.
@@ -94,6 +98,21 @@ enum Action {
     Claude {
         server: Value,
     },
+    /// Uninstall: delete a file install created (`old` is what is there now).
+    Delete {
+        real: PathBuf,
+        old: Vec<u8>,
+    },
+    /// Uninstall: remove our skill link.
+    Unlink {
+        link: PathBuf,
+    },
+    /// Uninstall: `claude mcp remove --scope user`.
+    ClaudeRemove,
+    /// Uninstall: grovekeeper's copy of the skill and its directories.
+    RemoveSkill {
+        dir: PathBuf,
+    },
 }
 
 struct Step {
@@ -138,7 +157,7 @@ impl Plan {
 pub fn run(opts: &Options) -> Result<()> {
     let bin = hooks::current_bin()?;
     let home = state::home()?;
-    let data = state::base("XDG_DATA_HOME", ".local/share")?.join("grovekeeper");
+    let data = state::data_path()?;
     let skill_dir = data.join("skills").join(SERVER);
     let metrics = !opts.no_metrics && config::load()?.metrics_enabled;
     let mut plan = Plan::default();
@@ -199,7 +218,7 @@ pub fn run(opts: &Options) -> Result<()> {
         }
         println!("dry run: {changes} change(s) planned; nothing was written");
     } else {
-        let made = apply(&plan, &home, &skill_dir)?;
+        let made = apply(&plan, &home, &skill_dir, false)?.made;
         if let Err(error) = hooks::refresh_all() {
             println!("warning: {error:#}");
         }
@@ -226,6 +245,383 @@ pub fn run(opts: &Options) -> Result<()> {
          and restart running agent sessions so they load the skill and the MCP server"
     );
     Ok(())
+}
+
+// Uninstall -----------------------------------------------------------------------
+
+/// `grovekeeper uninstall [--purge]`.
+pub fn uninstall(purge: bool) -> Result<()> {
+    let result = uninstall_steps(purge);
+    // Printed on every exit, the early ones included.
+    match hooks::current_bin() {
+        Ok(bin) => {
+            let bin_dir = bin.parent().unwrap_or(Path::new("/"));
+            println!(
+                "to remove the program: rm {} (or `cargo uninstall grovekeeper` if you installed it with cargo)",
+                shell_quote(&bin.to_string_lossy())
+            );
+            println!(
+                "if the release installer put {} on PATH, it added a line to your shell profile \
+                 (~/.profile, ~/.bashrc, ~/.bash_profile, ~/.zshrc or ~/.config/fish/conf.d/) that sources \
+                 an `env` file there; delete that line unless other programs in that directory need it",
+                bin_dir.display()
+            );
+        }
+        Err(error) => println!(
+            "to remove the program: delete the grovekeeper binary (its path is unknown: {error:#}); \
+             if the release installer put it on PATH, also delete the line it added to your shell \
+             profile (~/.profile, ~/.bashrc, ~/.bash_profile, ~/.zshrc or ~/.config/fish/conf.d/) \
+             that sources an `env` file in that directory"
+        ),
+    }
+    let failures = result?;
+    if failures > 0 {
+        bail!(
+            "{failures} step(s) failed (see the warnings above); fix them, then run `grovekeeper uninstall` again"
+        );
+    }
+    Ok(())
+}
+
+/// Every uninstall step; the number that failed and were warned about.
+fn uninstall_steps(purge: bool) -> Result<usize> {
+    let home = state::home()?;
+    let skill_dir = state::data_path()?.join("skills").join(SERVER);
+    if purge {
+        state::purge_check()?;
+    }
+    // Read before anything changes: purge must know which vault to keep.
+    let vault = purge
+        .then(config::load)
+        .transpose()?
+        .map(|c| c.memory_vault.value);
+
+    let mut hook_failures = 0;
+    for repo in registry::load()?.repos {
+        let common = &repo.common_dir;
+        if !common.is_dir() || !hooks::is_installed(common) {
+            continue;
+        }
+        let dir = repo.live_worktree().unwrap_or(common);
+        match hooks::uninstall(dir) {
+            Ok(_) => println!("git hooks removed: {}", dir.display()),
+            Err(error) => {
+                println!("warning: git hooks of {}: {error:#}", dir.display());
+                hook_failures += 1;
+            }
+        }
+    }
+
+    let store = Store::open()?;
+    let mut plan = Plan::default();
+    let mut seen = BTreeSet::new();
+    let mut settled = Vec::new();
+    let mut rules_done = HashMap::new();
+    for h in &harness::all()? {
+        if let Some((real, what)) = rules_target(&mut plan, h, &home, &mut rules_done) {
+            settled.extend(plan_undo(
+                &mut plan,
+                &store,
+                &mut seen,
+                what,
+                real,
+                |text| Ok(remove_section(text)?.map(String::into_bytes)),
+            ));
+        }
+        for dir in &h.skill_dirs {
+            let link = dir.join(SERVER);
+            if fs::read_link(&link).is_ok_and(|target| target == skill_dir) {
+                plan.change(
+                    format!("{}: skill link {} removed", h.name, link.display()),
+                    Action::Unlink { link },
+                );
+            }
+        }
+        let what = format!(
+            "{}: MCP server {SERVER} in {}",
+            h.name,
+            h.mcp_config.display()
+        );
+        match h.name {
+            "claude" if claude_server(&h.mcp_config).is_none() => {}
+            "claude" if find_on_path("claude").is_none() => plan.note(format!(
+                "claude: the claude command is not on PATH; remove the MCP server with:\n  \
+                 claude mcp remove --scope user {SERVER}"
+            )),
+            "claude" => plan.change(
+                format!("claude: MCP server {SERVER} removed (claude mcp remove --scope user)"),
+                Action::ClaudeRemove,
+            ),
+            "codex" => settled.extend(undo_file(
+                &mut plan,
+                &store,
+                &mut seen,
+                what,
+                &h.mcp_config,
+                |text| Ok(codex_remove(text)?.map(String::into_bytes)),
+            )),
+            _ => settled.extend(undo_file(
+                &mut plan,
+                &store,
+                &mut seen,
+                what,
+                &h.mcp_config,
+                |text| {
+                    edit_json_text(text, |root| {
+                        if let Some(servers) =
+                            root.get_mut("mcpServers").and_then(Value::as_object_mut)
+                            && servers.shift_remove(SERVER).is_some()
+                            && servers.is_empty()
+                        {
+                            root.shift_remove("mcpServers");
+                        }
+                        Ok(())
+                    })
+                },
+            )),
+        }
+        if let Some(file) = &h.hook_config {
+            let antigravity = h.name == "antigravity";
+            let what = format!("{}: hooks in {}", h.name, file.display());
+            settled.extend(undo_file(
+                &mut plan,
+                &store,
+                &mut seen,
+                what,
+                file,
+                |text| {
+                    edit_json_text(text, |root| {
+                        for event in [&SESSION_START, &SESSION_END, &PRE_TOOL] {
+                            if antigravity {
+                                set_antigravity_hook(root, event, None)?;
+                            } else {
+                                set_hook(root, event, None)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            ));
+        }
+    }
+    for path in store.manifest.files.keys().filter(|p| !seen.contains(*p)) {
+        plan.note(format!(
+            "{}: changed by install but no longer a harness file; left alone",
+            path.display()
+        ));
+    }
+    // Files with nothing left to undo need no record.
+    let mut store = store;
+    for path in settled {
+        store.forget(&path)?;
+    }
+    match fs::symlink_metadata(&skill_dir) {
+        Ok(meta) if meta.is_dir() => plan.change(
+            format!("skill: {} removed", skill_dir.display()),
+            Action::RemoveSkill {
+                dir: skill_dir.clone(),
+            },
+        ),
+        Ok(_) => plan.note(format!(
+            "skill: {} is not a directory; left alone",
+            skill_dir.display()
+        )),
+        Err(_) => {}
+    }
+    drop(store);
+    let applied = apply(&plan, &home, &skill_dir, true)?;
+    println!(
+        "{}",
+        if applied.made == 0 {
+            "no changes".to_string()
+        } else {
+            format!("{} change(s) made", applied.made)
+        }
+    );
+    let mut failures = hook_failures + applied.failed;
+
+    if purge && failures > 0 {
+        println!("warning: nothing was purged, because the steps above did not all succeed");
+    } else if purge {
+        match enable::disable_all() {
+            Err(error) => {
+                println!("warning: {error:#}; nothing was purged");
+                failures += 1;
+            }
+            Ok(()) => {
+                println!(
+                    "grovekeeper is off in every registered repository; its graphs, caches and keys are gone"
+                );
+                if let Err(error) = purge_own(vault.expect("loaded for purge")) {
+                    println!("warning: purge stopped: {error:#}");
+                    failures += 1;
+                }
+                println!(
+                    "kept your configuration {}; delete it by hand if you no longer want it",
+                    config::path()?.display()
+                );
+            }
+        }
+    } else {
+        let repos = registry::load()?.repos;
+        if !repos.is_empty() {
+            println!(
+                "grovekeeper is still enabled in these repositories; to turn it off and remove its graphs, run:"
+            );
+            for repo in &repos {
+                let path = repo.live_worktree().unwrap_or(&repo.common_dir);
+                println!(
+                    "  grovekeeper enable off {}",
+                    shell_quote(&path.to_string_lossy())
+                );
+            }
+        }
+    }
+    Ok(failures)
+}
+
+/// The top-level entries of `<state>` this version writes: the registry
+/// (registry.rs), install's manifest and backups (install.rs) and the metrics
+/// database and opt-out markers (metrics/store.rs, metrics/optout.rs). Only
+/// backup runs named as `backup_dir` names them are ours. `nudge/`
+/// (harness/nudge.rs) is not listed: grovekeeper 0.1 writes the same files
+/// there in the same format, so they cannot be told apart.
+const STATE_OWN: [state::Owned; 5] = [
+    ("repos.json", None),
+    ("repos.lock", None),
+    ("install", None),
+    ("metrics", None),
+    ("backups", Some(is_backup_run)),
+];
+/// In `<data>`: the skill. The default vault `vault/` is never deleted, and
+/// `backups/` there is grovekeeper 0.1's installer backups.
+const DATA_OWN: [state::Owned; 1] = [("skills", None)];
+
+/// `YYYYMMDDTHHMMSSZ`, optionally `-<n>`: a run directory `backup_dir` made.
+fn is_backup_run(name: &str) -> bool {
+    let (stamp, number) = name.split_once('-').unwrap_or((name, "1"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    stamp.len() == 16
+        && digits(&stamp[..8])
+        && &stamp[8..9] == "T"
+        && digits(&stamp[9..15])
+        && &stamp[15..] == "Z"
+        && digits(number)
+}
+
+/// Delete this version's entries in `<state>` and `<data>`, printing each path.
+fn purge_own(vault: PathBuf) -> Result<()> {
+    let state_dir = state::state_path()?;
+    let data_dir = state::data_path()?;
+    let nudge = state_dir.join("nudge");
+    let version = env!("CARGO_PKG_VERSION");
+    let quoted = |path: &Path| shell_quote(&path.to_string_lossy());
+    let keep = [vault, data_dir.join("vault")];
+    state::purge(&STATE_OWN, &DATA_OWN, &keep, |done| match done {
+        state::Purged::Deleted(path) => println!("deleted {}", path.display()),
+        state::Purged::Vault(path) if path == state_dir || path == data_dir => println!(
+            "left {} alone: it is inside the memory vault, which grovekeeper never deletes",
+            path.display()
+        ),
+        state::Purged::Vault(path) => println!(
+            "kept the memory vault {}: grovekeeper never deletes it. To delete it by hand: rm -r {}",
+            path.display(),
+            quoted(path)
+        ),
+        state::Purged::HoldsVault(path) => println!(
+            "kept {}: it contains the memory vault, which grovekeeper never deletes",
+            path.display()
+        ),
+        state::Purged::Kept(path) if path == nudge => println!(
+            "kept {} (nudge counters, which grovekeeper 0.1 also writes there in the same format; \
+             safe to delete by hand: rm -r {})",
+            path.display(),
+            quoted(path)
+        ),
+        state::Purged::Kept(path) => println!(
+            "kept {} (not created by grovekeeper {version}; delete by hand: rm -r {})",
+            path.display(),
+            quoted(path)
+        ),
+    })
+}
+
+/// `plan_undo` for a harness file given by its configured path.
+fn undo_file(
+    plan: &mut Plan,
+    store: &Store,
+    seen: &mut BTreeSet<PathBuf>,
+    what: String,
+    path: &Path,
+    strip: impl FnOnce(&str) -> Result<Option<Vec<u8>>>,
+) -> Option<PathBuf> {
+    match real_path(path) {
+        Ok(real) => plan_undo(plan, store, seen, what, real, strip),
+        Err(error) => {
+            plan.note(format!("{what}: {error:#}; left alone"));
+            None
+        }
+    }
+}
+
+/// Undo install's change to one file: its pristine copy when nobody changed it
+/// since install's last write, else `strip` (only our entries removed; `None`
+/// when it holds none). A file that cannot be edited is left alone with a note.
+/// Returns the path when there is nothing to undo in it.
+fn plan_undo(
+    plan: &mut Plan,
+    store: &Store,
+    seen: &mut BTreeSet<PathBuf>,
+    what: String,
+    real: PathBuf,
+    strip: impl FnOnce(&str) -> Result<Option<Vec<u8>>>,
+) -> Option<PathBuf> {
+    seen.insert(real.clone());
+    let current = match read_optional(&real) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Some(real),
+        Err(error) => {
+            plan.note(format!("{what}: {error:#}; left alone"));
+            return None;
+        }
+    };
+    match store.restorable(&real, &current) {
+        Some(None) => plan.change(
+            format!("{what} removed (install created it)"),
+            Action::Delete { real, old: current },
+        ),
+        Some(Some(pristine)) if pristine == current => {
+            plan.note(format!("{what} unchanged"));
+            return Some(real);
+        }
+        Some(Some(pristine)) => plan.change(
+            format!("{what} restored"),
+            Action::File {
+                real,
+                old: Some(current),
+                new: pristine,
+            },
+        ),
+        None => match std::str::from_utf8(&current)
+            .context("not UTF-8 text")
+            .and_then(strip)
+        {
+            Ok(None) => {
+                plan.note(format!("{what} unchanged"));
+                return Some(real);
+            }
+            Ok(Some(new)) => plan.change(
+                format!("{what}: grovekeeper's entries removed"),
+                Action::File {
+                    real,
+                    old: Some(current),
+                    new,
+                },
+            ),
+            Err(error) => plan.note(format!("{what}: {error:#}; left alone")),
+        },
+    }
+    None
 }
 
 // Rules ---------------------------------------------------------------------------
@@ -296,15 +692,15 @@ pub fn upsert_section(text: &str, block: &str, level: usize) -> Option<String> {
     Some(format!("{}\n\n{marked}", text.trim_end_matches('\n')))
 }
 
-/// The rules block, in the file the harness reads. A symlinked rules file is
-/// edited at its target, once even when several harnesses share it.
-fn plan_rules(
+/// The file to edit for the harness's rules (a link's target), with a label;
+/// `None`, with a note, when it is left alone or another harness's rules
+/// already cover it.
+fn rules_target(
     plan: &mut Plan,
     h: &Harness,
     home: &Path,
-    skill_dir: &Path,
     done: &mut HashMap<PathBuf, &'static str>,
-) -> Result<()> {
+) -> Option<(PathBuf, String)> {
     let path = &h.rules_file;
     let what = format!("{}: rules {}", h.name, path.display());
     let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
@@ -316,11 +712,11 @@ fn plan_rules(
                     "{what} links to {}, which is not a file; left alone",
                     target.display()
                 ));
-                return Ok(());
+                return None;
             }
             Err(_) => {
                 plan.note(format!("{what} links to a missing file; left alone"));
-                return Ok(());
+                return None;
             }
         }
     } else {
@@ -329,10 +725,10 @@ fn plan_rules(
     let home_real = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     if linked && !real.starts_with(&home_real) {
         plan.note(format!(
-            "{what} links to {} outside the home directory; add the block there by hand",
+            "{what} links to {} outside the home directory; edit the block there by hand",
             real.display()
         ));
-        return Ok(());
+        return None;
     }
     let key = real.canonicalize().unwrap_or_else(|_| real.clone());
     if let Some(other) = done.get(&key) {
@@ -340,28 +736,63 @@ fn plan_rules(
             "{what} links to {}, handled as {other}'s rules",
             real.display()
         ));
-        return Ok(());
+        return None;
     }
     done.insert(key, h.name);
-    let old = read_optional(&real)?;
-    let text = utf8(&real, old.as_deref())?;
-    let level = heading_level(h.name);
-    let block = render(level, &skill_reference(h.name, skill_dir, home));
-    let Some(new) = upsert_section(text, &block, level) else {
-        plan.note(format!(
-            "{what}: grovekeeper markers damaged (expected one {START} followed by one {END}); \
-             left alone, fix by hand"
-        ));
-        return Ok(());
-    };
     let what = if linked {
         format!("{what} (at {})", real.display())
     } else {
         what
     };
+    Some((real, what))
+}
+
+/// The rules block, in the file the harness reads. A symlinked rules file is
+/// edited at its target, once even when several harnesses share it.
+fn plan_rules(
+    plan: &mut Plan,
+    h: &Harness,
+    home: &Path,
+    skill_dir: &Path,
+    done: &mut HashMap<PathBuf, &'static str>,
+) -> Result<()> {
+    let Some((real, what)) = rules_target(plan, h, home, done) else {
+        return Ok(());
+    };
+    let old = read_optional(&real)?;
+    let text = utf8(&real, old.as_deref())?;
+    let level = heading_level(h.name);
+    let block = render(level, &skill_reference(h.name, skill_dir, home));
+    let Some(new) = upsert_section(text, &block, level) else {
+        plan.note(format!("{what}: {}; left alone", damaged()));
+        return Ok(());
+    };
     let changed = (new != text || old.is_none()).then(|| new.into_bytes());
     plan.file(what, real, old, changed);
     Ok(())
+}
+
+/// `text` without our marked block; `None` when it has none. An error when the
+/// markers are damaged: guessing which text is ours could delete theirs.
+fn remove_section(text: &str) -> Result<Option<String>> {
+    match (text.matches(START).count(), text.matches(END).count()) {
+        (0, 0) => return Ok(None),
+        (1, 1) => {}
+        _ => bail!(damaged()),
+    }
+    let start = text.find(START).context(damaged())?;
+    let end = start + text[start..].find(END).context(damaged())?;
+    let before = text[..start].trim_end_matches('\n');
+    let after = text[end + END.len()..].trim_start_matches('\n');
+    Ok(Some(match (before.is_empty(), after.is_empty()) {
+        (false, false) => format!("{before}\n\n{after}"),
+        (false, true) => format!("{before}\n"),
+        _ => after.to_string(),
+    }))
+}
+
+fn damaged() -> String {
+    format!("grovekeeper markers damaged (expected one {START} followed by one {END}); fix by hand")
 }
 
 fn plan_skill_links(plan: &mut Plan, h: &Harness, skill_dir: &Path) {
@@ -459,7 +890,7 @@ fn plan_mcp(plan: &mut Plan, h: &Harness, bin: &Path) -> Result<()> {
 }
 
 /// Claude Code's current user-scope entry for our server.
-fn claude_server(path: &Path) -> Option<Value> {
+pub(crate) fn claude_server(path: &Path) -> Option<Value> {
     let config: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     config.get("mcpServers")?.get(SERVER).cloned()
 }
@@ -518,6 +949,28 @@ fn codex_server(text: &str, command: &str) -> Result<String> {
     Ok(result)
 }
 
+/// The file without `[mcp_servers.grovekeeper]`; `None` when it has none.
+fn codex_remove(text: &str) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("invalid TOML")?;
+    let removed = doc
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|servers| servers.remove(SERVER));
+    if removed.is_none() {
+        return Ok(None);
+    }
+    let result = doc.to_string();
+    let check: toml::Table = toml::from_str(&result).context("the edited file does not parse")?;
+    if check
+        .get("mcp_servers")
+        .and_then(|s| s.get(SERVER))
+        .is_some()
+    {
+        bail!("could not remove [mcp_servers.{SERVER}] safely; edit it by hand");
+    }
+    Ok(Some(result))
+}
+
 // Hooks ---------------------------------------------------------------------------
 
 /// A path as one shell word.
@@ -531,7 +984,7 @@ fn shell_quote(text: &str) -> String {
 }
 
 /// The first shell word of `text` (quotes removed) and the rest.
-fn split_word(text: &str) -> (String, &str) {
+pub(crate) fn split_word(text: &str) -> (String, &str) {
     let text = text.trim_start();
     let mut word = String::new();
     let mut quote = None;
@@ -778,42 +1231,49 @@ fn plan_hooks(
     Ok(())
 }
 
+/// Grovekeeper's hook commands anywhere in `value`, with their subcommand.
+pub(crate) fn hook_commands(value: &Value) -> Vec<(&'static str, &str)> {
+    fn walk<'a>(value: &'a Value, found: &mut Vec<(&'static str, &'a str)>) {
+        match value {
+            Value::String(text) => found.extend(hook_subcommand(text).map(|s| (s, text.as_str()))),
+            Value::Array(items) => items.iter().for_each(|v| walk(v, found)),
+            Value::Object(map) => map.values().for_each(|v| walk(v, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(value, &mut found);
+    found
+}
+
 /// What grovekeeper's hook commands anywhere in `value` provide: `metrics`,
 /// `recall`, `nudge`.
 fn hook_features(value: &Value) -> BTreeSet<&'static str> {
     let mut features = BTreeSet::new();
-    let mut add = |command: &str| match hook_subcommand(command) {
-        Some("session-start") => {
-            let words: Vec<&str> = command.split_whitespace().collect();
-            if words.contains(&"--recall") {
-                features.insert("recall");
+    for (subcommand, command) in hook_commands(value) {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        match subcommand {
+            "session-start" => {
+                if words.contains(&"--recall") {
+                    features.insert("recall");
+                }
+                if !words.contains(&"--no-metrics") {
+                    features.insert("metrics");
+                }
             }
-            if !words.contains(&"--no-metrics") {
+            "session-end" => {
                 features.insert("metrics");
             }
-        }
-        Some("session-end") => {
-            features.insert("metrics");
-        }
-        Some("nudge") => {
-            features.insert("nudge");
-        }
-        _ => {}
-    };
-    fn walk(value: &Value, add: &mut dyn FnMut(&str)) {
-        match value {
-            Value::String(text) => add(text),
-            Value::Array(items) => items.iter().for_each(|v| walk(v, add)),
-            Value::Object(map) => map.values().for_each(|v| walk(v, add)),
-            _ => {}
+            _ => {
+                features.insert("nudge");
+            }
         }
     }
-    walk(value, &mut add);
     features
 }
 
 /// Whether OMP's `skills.customDirectories` lists `skills`.
-fn omp_discovers(skills: &Path, config: &str, home: &Path) -> bool {
+pub(crate) fn omp_discovers(skills: &Path, config: &str, home: &Path) -> bool {
     let lines: Vec<&str> = config.lines().collect();
     lines.iter().enumerate().any(|(index, line)| {
         line.trim() == "customDirectories:"
@@ -879,23 +1339,26 @@ fn edit_json(
     let real = real_path(path)?;
     let old = read_optional(&real)?;
     let text = utf8(&real, old.as_deref())?;
+    let new = edit_json_text(text, change).with_context(|| real.display().to_string())?;
+    Ok((real, old, new))
+}
+
+/// `change` applied to the JSON object in `text`, in the text's indentation;
+/// `None` when the value is unchanged.
+fn edit_json_text(
+    text: &str,
+    change: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
     let mut value: Value = if text.trim().is_empty() {
         json!({})
     } else {
-        serde_json::from_str(text).with_context(|| {
-            format!(
-                "{}: invalid JSON; fix it, then run install again",
-                real.display()
-            )
-        })?
+        serde_json::from_str(text).context("invalid JSON; fix it, then run the command again")?
     };
     let before = value.clone();
-    let root = value
-        .as_object_mut()
-        .with_context(|| format!("{}: not a JSON object", real.display()))?;
-    change(root).with_context(|| format!("cannot edit {}", real.display()))?;
+    let root = value.as_object_mut().context("not a JSON object")?;
+    change(root)?;
     if value == before {
-        return Ok((real, old, None));
+        return Ok(None);
     }
     let indent = indent_of(text);
     let mut out = Vec::new();
@@ -903,7 +1366,7 @@ fn edit_json(
     let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
     value.serialize(&mut serializer)?;
     out.push(b'\n');
-    Ok((real, old, Some(out)))
+    Ok(Some(out))
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -917,6 +1380,9 @@ struct Manifest {
     version: u32,
     /// Keyed by the path install writes (a symlinked file's target).
     files: BTreeMap<PathBuf, Entry>,
+    /// Directories install created for harness files and skill links.
+    #[serde(default)]
+    dirs: BTreeSet<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -931,18 +1397,20 @@ struct Entry {
 }
 
 struct Store {
+    /// `<state>/install`, created on the first save.
     dir: PathBuf,
     manifest: Manifest,
 }
 
 impl Store {
     fn open() -> Result<Store> {
-        let dir = state::private_dir(state::state_dir()?.join("install"))?;
+        let dir = state::state_path()?.join("install");
         let path = dir.join("manifest.json");
         let manifest = match read_optional(&path)? {
             None => Manifest {
                 version: 1,
                 files: BTreeMap::new(),
+                dirs: BTreeSet::new(),
             },
             Some(bytes) => serde_json::from_slice(&bytes).with_context(|| {
                 format!("{} is damaged; move it aside to continue", path.display())
@@ -958,9 +1426,14 @@ impl Store {
         Ok(Store { dir, manifest })
     }
 
+    fn private_dir(&self) -> Result<PathBuf> {
+        state::state_dir()?;
+        state::private_dir(self.dir.clone())
+    }
+
     fn save(&self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.manifest)?;
-        state::write_atomic_nofollow(&self.dir.join("manifest.json"), &bytes, true)
+        state::write_atomic_nofollow(&self.private_dir()?.join("manifest.json"), &bytes, true)
     }
 
     /// Mark the pristine copy of every file changed since install's last write invalid.
@@ -988,7 +1461,7 @@ impl Store {
             None => None,
             Some(bytes) => {
                 let name = hash(path.as_os_str().as_encoded_bytes());
-                let dir = state::private_dir(self.dir.join("pristine"))?;
+                let dir = state::private_dir(self.private_dir()?.join("pristine"))?;
                 state::write_atomic_nofollow(&dir.join(&name), bytes, true)?;
                 Some(name)
             }
@@ -1009,80 +1482,265 @@ impl Store {
         }
         self.save()
     }
+
+    /// The pristine bytes of `path` when uninstall may restore them: the file
+    /// is exactly what install last wrote. `Some(None)`: install created it.
+    fn restorable(&self, path: &Path, current: &[u8]) -> Option<Option<Vec<u8>>> {
+        let entry = self.manifest.files.get(path)?;
+        if !entry.pristine_valid || entry.written != hash(current) {
+            return None;
+        }
+        match &entry.pristine {
+            None => Some(None),
+            Some(name) => fs::read(self.dir.join("pristine").join(name))
+                .ok()
+                .map(Some),
+        }
+    }
+
+    /// Drop `path` and its pristine copy (uninstall handled it).
+    fn forget(&mut self, path: &Path) -> Result<()> {
+        if let Some(entry) = self.manifest.files.remove(path) {
+            if let Some(name) = entry.pristine {
+                let _ = fs::remove_file(self.dir.join("pristine").join(name));
+            }
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// `dir` with its missing parents, each recorded before it is made.
+    fn create_dirs(&mut self, dir: &Path) -> Result<()> {
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|d| fs::symlink_metadata(d).is_err())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.manifest
+            .dirs
+            .extend(missing.iter().map(|d| d.to_path_buf()));
+        self.save()?;
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))
+    }
+
+    /// Remove the directories install created that are empty now, deepest
+    /// first; one that holds something is someone else's now and stays.
+    fn remove_dirs(&mut self) -> Result<()> {
+        if self.manifest.dirs.is_empty() {
+            return Ok(());
+        }
+        for dir in std::mem::take(&mut self.manifest.dirs).iter().rev() {
+            if fs::remove_dir(dir).is_ok() {
+                println!("removed empty directory {}", dir.display());
+            }
+        }
+        self.save()
+    }
+
+    /// Delete the manifest once nothing is left in it.
+    fn finish(self) -> Result<()> {
+        if !self.manifest.files.is_empty() || !self.manifest.dirs.is_empty() {
+            return Ok(());
+        }
+        for path in [self.dir.join("manifest.json"), self.dir.join("pristine")] {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(&path)?,
+                Ok(_) => fs::remove_file(&path)?,
+                Err(_) => {}
+            }
+        }
+        let _ = fs::remove_dir(&self.dir);
+        Ok(())
+    }
 }
 
 // Applying the plan ---------------------------------------------------------------
 
-/// Carry out the plan, printing each step; the number of changes made.
-fn apply(plan: &Plan, home: &Path, skill_dir: &Path) -> Result<usize> {
+/// What `apply` did: changes made, and (uninstall only) steps that failed.
+struct Applied {
+    made: usize,
+    failed: usize,
+}
+
+/// This run's backup directory, made on the first backup.
+struct Backups<'a> {
+    home: &'a Path,
+    dir: Option<PathBuf>,
+}
+
+impl Backups<'_> {
+    fn save(&mut self, real: &Path, old: &[u8]) -> Result<()> {
+        let dir = match &self.dir {
+            Some(dir) => dir.clone(),
+            None => self.dir.insert(backup_dir()?).clone(),
+        };
+        let relative = real
+            .strip_prefix(self.home)
+            .or_else(|_| real.strip_prefix("/"))
+            .unwrap_or(real);
+        let parent = private_dirs(&dir, relative.parent().unwrap_or(Path::new("")))?;
+        let name = relative.file_name().context("a backup needs a file name")?;
+        state::write_atomic_nofollow(&parent.join(name), old, false)
+    }
+}
+
+/// Carry out the plan, printing each step. `undo` (uninstall) drops each file
+/// it writes from the manifest instead of recording it, and a step that fails
+/// is reported with what to do by hand while the remaining steps still run;
+/// install stops at the first failure.
+fn apply(plan: &Plan, home: &Path, skill_dir: &Path, undo: bool) -> Result<Applied> {
     let mut store = Store::open()?;
-    store.check()?;
-    let mut backup: Option<PathBuf> = None;
-    let mut made = 0;
+    if !undo {
+        store.check()?;
+    }
+    let mut backups = Backups { home, dir: None };
+    let mut applied = Applied { made: 0, failed: 0 };
     for step in &plan.0 {
-        match &step.action {
-            Action::Note => {
+        if let Action::Note = step.action {
+            println!("{}", step.text);
+            continue;
+        }
+        match apply_step(step, &mut store, &mut backups, skill_dir, undo) {
+            Ok(true) => {
                 println!("{}", step.text);
-                continue;
+                applied.made += 1;
             }
-            Action::Skill { path } => {
-                let data = state::data_dir()?;
-                private_dirs(&data, skill_dir.strip_prefix(&data)?)?;
-                state::write_atomic_nofollow(path, SKILL.as_bytes(), true)?;
+            Ok(false) => {}
+            Err(error) if undo => {
+                println!(
+                    "warning: this step failed: {}: {error:#}; {}",
+                    step.text,
+                    by_hand(&step.action)
+                );
+                applied.failed += 1;
             }
-            Action::File { real, old, new } => {
-                // Something else (often the harness itself) may have written it since.
-                if read_optional(real)? != *old {
-                    println!(
-                        "{}: skipped, {} changed while install ran; run install again",
-                        step.text,
-                        real.display()
-                    );
-                    continue;
-                }
+            Err(error) => return Err(error),
+        }
+    }
+    let finish = || -> Result<()> {
+        if backups.dir.is_some() {
+            prune_backups()?;
+        }
+        if undo {
+            store.remove_dirs()?;
+            store.finish()?;
+        }
+        Ok(())
+    };
+    match finish() {
+        Err(error) if undo => {
+            println!("warning: {error:#}");
+            applied.failed += 1;
+        }
+        other => other?,
+    }
+    Ok(applied)
+}
+
+/// What a user can do instead of a failed uninstall step.
+fn by_hand(action: &Action) -> String {
+    let quoted = |path: &Path| shell_quote(&path.to_string_lossy());
+    match action {
+        Action::ClaudeRemove => {
+            format!("remove it by hand: claude mcp remove --scope user {SERVER}")
+        }
+        Action::File { real, .. } => format!(
+            "remove grovekeeper's entries from {} by hand, or fix the error and run uninstall again",
+            real.display()
+        ),
+        Action::Delete { real, .. } => format!("delete it by hand: rm {}", quoted(real)),
+        Action::Unlink { link } => format!("remove it by hand: rm {}", quoted(link)),
+        Action::RemoveSkill { dir } => format!("remove it by hand: rm -r {}", quoted(dir)),
+        _ => "fix the error and run the command again".into(),
+    }
+}
+
+/// One step; `false` when it was skipped (printed here).
+fn apply_step(
+    step: &Step,
+    store: &mut Store,
+    backups: &mut Backups,
+    skill_dir: &Path,
+    undo: bool,
+) -> Result<bool> {
+    let skipped = |real: &Path| {
+        println!(
+            "{}: skipped, {} changed while this ran; run the command again",
+            step.text,
+            real.display()
+        );
+        Ok(false)
+    };
+    match &step.action {
+        Action::Note => return Ok(false),
+        Action::Skill { path } => {
+            let data = state::data_dir()?;
+            private_dirs(&data, skill_dir.strip_prefix(&data)?)?;
+            state::write_atomic_nofollow(path, SKILL.as_bytes(), true)?;
+        }
+        Action::File { real, old, new } => {
+            // Something else (often the harness itself) may have written it since.
+            if read_optional(real)? != *old {
+                return skipped(real);
+            }
+            if !undo {
                 store.remember(real, old.as_deref())?;
-                let mode = fs::metadata(real).ok().map(|m| m.permissions());
-                if let Some(old) = old {
-                    let dir = match &backup {
-                        Some(dir) => dir.clone(),
-                        None => backup.insert(backup_dir()?).clone(),
-                    };
-                    let relative = real
-                        .strip_prefix(home)
-                        .or_else(|_| real.strip_prefix("/"))
-                        .unwrap_or(real);
-                    let parent = private_dirs(&dir, relative.parent().unwrap_or(Path::new("")))?;
-                    let name = relative.file_name().context("a backup needs a file name")?;
-                    state::write_atomic_nofollow(&parent.join(name), old, false)?;
-                }
-                if let Some(parent) = real.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("cannot create {}", parent.display()))?;
-                }
-                state::write_atomic_nofollow(real, new, true)?;
-                if let Some(mode) = mode {
-                    fs::set_permissions(real, mode).with_context(|| {
-                        format!("cannot restore the mode of {}", real.display())
-                    })?;
-                }
+            }
+            let mode = fs::metadata(real).ok().map(|m| m.permissions());
+            if let Some(old) = old {
+                backups.save(real, old)?;
+            }
+            if let Some(parent) = real.parent() {
+                store.create_dirs(parent)?;
+            }
+            state::write_atomic_nofollow(real, new, true)?;
+            if let Some(mode) = mode {
+                fs::set_permissions(real, mode)
+                    .with_context(|| format!("cannot restore the mode of {}", real.display()))?;
+            }
+            if undo {
+                store.forget(real)?;
+            } else {
                 store.written(real, new)?;
             }
-            Action::Link { link, target } => {
-                if let Some(parent) = link.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("cannot create {}", parent.display()))?;
-                }
-                state::symlink(target, link)?;
-            }
-            Action::Claude { server } => register_claude(server)?,
         }
-        println!("{}", step.text);
-        made += 1;
+        Action::Delete { real, old } => {
+            if read_optional(real)?.as_ref() != Some(old) {
+                return skipped(real);
+            }
+            backups.save(real, old)?;
+            fs::remove_file(real).with_context(|| format!("cannot remove {}", real.display()))?;
+            store.forget(real)?;
+        }
+        Action::Link { link, target } => {
+            if let Some(parent) = link.parent() {
+                store.create_dirs(parent)?;
+            }
+            state::symlink(target, link)?;
+        }
+        Action::Unlink { link } => {
+            fs::remove_file(link).with_context(|| format!("cannot remove {}", link.display()))?;
+        }
+        Action::Claude { server } => register_claude(server)?,
+        Action::ClaudeRemove => unregister_claude()?,
+        Action::RemoveSkill { dir } => {
+            let file = dir.join("SKILL.md");
+            if fs::symlink_metadata(&file).is_ok() {
+                fs::remove_file(&file)
+                    .with_context(|| format!("cannot remove {}", file.display()))?;
+            }
+            if let Err(error) = fs::remove_dir(dir) {
+                println!("{}: kept, {error} (other files are in it)", dir.display());
+            }
+            // `<data>/skills`, unless something else is in it.
+            if let Some(parent) = dir.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
     }
-    if backup.is_some() {
-        prune_backups()?;
-    }
-    Ok(made)
+    Ok(true)
 }
 
 /// `base/relative`, every directory from `base` down created `0700`.
@@ -1142,6 +1800,23 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|dir| dir.join(name))
         .find(|path| hooks::is_executable(path))
+}
+
+fn unregister_claude() -> Result<()> {
+    let claude = find_on_path("claude").context("the claude command is no longer on PATH")?;
+    let removed = Command::new(&claude)
+        .args(["mcp", "remove", "--scope", "user", SERVER])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("cannot run {}", claude.display()))?;
+    if !removed.status.success() {
+        bail!(
+            "claude mcp remove failed ({}): {}",
+            removed.status,
+            String::from_utf8_lossy(&removed.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn register_claude(server: &Value) -> Result<()> {

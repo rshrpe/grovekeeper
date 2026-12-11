@@ -38,11 +38,217 @@ pub fn config_dir() -> Result<PathBuf> {
 }
 
 pub fn state_dir() -> Result<PathBuf> {
-    private_dir(base("XDG_STATE_HOME", ".local/state")?.join("grovekeeper"))
+    private_dir(state_path()?)
 }
 
 pub fn data_dir() -> Result<PathBuf> {
-    private_dir(base("XDG_DATA_HOME", ".local/share")?.join("grovekeeper"))
+    private_dir(data_path()?)
+}
+
+/// `<state>` without creating it (for reading and purging).
+pub fn state_path() -> Result<PathBuf> {
+    Ok(base(STATE.0, STATE.1)?.join(OWN))
+}
+
+/// `<data>` without creating it (for reading and purging).
+pub fn data_path() -> Result<PathBuf> {
+    Ok(base(DATA.0, DATA.1)?.join(OWN))
+}
+
+const OWN: &str = "grovekeeper";
+const STATE: (&str, &str) = ("XDG_STATE_HOME", ".local/state");
+const DATA: (&str, &str) = ("XDG_DATA_HOME", ".local/share");
+
+/// A top-level entry of `<state>` or `<data>` that this version writes: its
+/// name, and for a directory shared by name with other writers, the test each
+/// of its entries' names must pass to count as ours.
+pub type Owned = (&'static str, Option<fn(&str) -> bool>);
+
+/// What `purge` did with one path, reported as it happens.
+pub enum Purged<'a> {
+    Deleted(&'a Path),
+    /// A vault, or a path inside one: never deleted.
+    Vault(&'a Path),
+    /// Not written by this version and holding a vault deeper inside: left
+    /// whole, with no advice to delete it.
+    HoldsVault(&'a Path),
+    /// Not written by this version: left for the user.
+    Kept(&'a Path),
+}
+
+/// Delete what this version wrote in `<state>` and `<data>` (`uninstall
+/// --purge`): the entries named in `state_own` and `data_own`, except each of
+/// `keep` (vaults) and the directories leading to it. Every other entry is
+/// kept. A directory is removed itself only when nothing is left in it. Both
+/// paths are checked before anything is deleted; `report` hears of each path
+/// as it is handled; a directory that was already empty is removed silently.
+pub fn purge(
+    state_own: &[Owned],
+    data_own: &[Owned],
+    keep: &[PathBuf],
+    mut report: impl FnMut(Purged),
+) -> Result<()> {
+    let dirs = [(own_dir(STATE)?, state_own), (own_dir(DATA)?, data_own)];
+    let keep = Keep::new(keep);
+    for (dir, owned) in dirs {
+        let Some(dir) = dir else { continue };
+        if keep.covers(&dir) {
+            report(Purged::Vault(&dir));
+            continue;
+        }
+        let top = entries(&dir)?;
+        for path in &top {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            match owned.iter().find(|(own, _)| *own == name) {
+                None => left(path, &keep, &mut report),
+                Some((_, None)) => remove(path, &keep, &mut report)?,
+                Some((_, Some(ours))) => {
+                    if !fs::symlink_metadata(path)?.is_dir() {
+                        left(path, &keep, &mut report);
+                        continue;
+                    }
+                    let inner = entries(path)?;
+                    for inner in &inner {
+                        let name = inner.file_name().unwrap_or_default().to_string_lossy();
+                        if ours(&name) {
+                            remove(inner, &keep, &mut report)?;
+                        } else {
+                            left(inner, &keep, &mut report);
+                        }
+                    }
+                    if fs::remove_dir(path).is_ok() && !inner.is_empty() {
+                        report(Purged::Deleted(path));
+                    }
+                }
+            }
+        }
+        if fs::remove_dir(&dir).is_ok() && !top.is_empty() {
+            report(Purged::Deleted(&dir));
+        }
+    }
+    Ok(())
+}
+
+/// The vaults to keep, by the location of the path itself (a link to a vault
+/// is kept as a link) and by where it leads.
+struct Keep(Vec<PathBuf>);
+
+impl Keep {
+    fn new(paths: &[PathBuf]) -> Keep {
+        let mut all = Vec::new();
+        for path in paths {
+            all.extend(located(path));
+            all.extend(path.canonicalize());
+        }
+        Keep(all)
+    }
+
+    /// `path` is a vault.
+    fn matches(&self, path: &Path) -> bool {
+        located(path).is_some_and(|at| self.0.contains(&at))
+    }
+
+    /// `path` is a vault or lies inside one.
+    fn covers(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|real| self.0.iter().any(|k| real.starts_with(k)))
+    }
+
+    /// `path` is a real directory with a vault somewhere inside.
+    fn inside(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+            && located(path).is_some_and(|at| self.0.iter().any(|k| k.starts_with(&at)))
+    }
+}
+
+/// Report a path purge does not delete: a vault, a directory holding one, or
+/// someone else's entry.
+fn left(path: &Path, keep: &Keep, report: &mut impl FnMut(Purged)) {
+    report(if keep.matches(path) {
+        Purged::Vault(path)
+    } else if keep.inside(path) {
+        Purged::HoldsVault(path)
+    } else {
+        Purged::Kept(path)
+    });
+}
+
+/// Where `path` itself is: its parent resolved, its last link not followed.
+fn located(path: &Path) -> Option<PathBuf> {
+    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+}
+
+fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(dir)
+        .with_context(|| format!("cannot read {}", dir.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+/// Remove `path` (a link is removed, never followed), keeping vaults and the
+/// directories leading to them.
+fn remove(path: &Path, keep: &Keep, report: &mut impl FnMut(Purged)) -> Result<()> {
+    if keep.matches(path) {
+        report(Purged::Vault(path));
+        return Ok(());
+    }
+    if keep.inside(path) {
+        for inner in entries(path)? {
+            remove(&inner, keep, report)?;
+        }
+        return Ok(());
+    }
+    let removed = if fs::symlink_metadata(path)?.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    removed.with_context(|| format!("cannot remove {}", path.display()))?;
+    report(Purged::Deleted(path));
+    Ok(())
+}
+
+/// Fail now when `purge` would refuse, before anything else changes.
+pub fn purge_check() -> Result<()> {
+    own_dir(STATE)?;
+    own_dir(DATA)?;
+    Ok(())
+}
+
+/// Grovekeeper's own directory under an XDG base, `None` when missing. Refused
+/// unless it is a real directory named `grovekeeper` directly under an
+/// absolute, normal base that is not `/`, and neither the home directory nor
+/// one of its parents.
+fn own_dir((variable, default): (&str, &str)) -> Result<Option<PathBuf>> {
+    let base = base(variable, default)?;
+    let normal = base
+        .components()
+        .skip(1)
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    let dir = base.join(OWN);
+    if !base.is_absolute() || base.parent().is_none() || !normal {
+        bail!(
+            "refusing to delete {}: {variable} must be an absolute path other than /",
+            dir.display()
+        );
+    }
+    if home()?.starts_with(&dir) {
+        bail!(
+            "refusing to delete {}: it holds the home directory",
+            dir.display()
+        );
+    }
+    match fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", dir.display())),
+        Ok(meta) if !meta.file_type().is_dir() => bail!(
+            "refusing to delete {}: it is not a directory (a link or file is in its place); remove it by hand",
+            dir.display()
+        ),
+        Ok(_) => Ok(Some(dir)),
+    }
 }
 
 /// Replace `path` atomically with `bytes` (temp file `0600` beside it, then rename).
