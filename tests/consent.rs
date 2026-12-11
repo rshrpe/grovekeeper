@@ -181,3 +181,28 @@ fn enable_registers_and_off_removes_only_own_files() {
         std::fs::read_to_string(env.dir.path().join("state/grovekeeper/repos.json")).unwrap();
     assert!(!registry.contains("linked"), "{registry}");
 }
+
+#[test]
+fn queries_are_denied_when_off_or_session_off() {
+    let env = Env::new();
+    let repo = env.repo("r");
+    let path = repo.to_str().unwrap();
+    env.git(&repo, &["config", "grovekeeper.mode", "off"]);
+    for tool in ["graph_stats", "query_graph", "get_section", "affected"] {
+        let output = env.gk(&[tool, path, "--json", r#"{"question":"x","id":"x"}"#]);
+        assert_eq!(output.status.code(), Some(5), "{tool} in an off repository");
+        let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(json["error"], "denied");
+    }
+    assert!(!repo.join(".grovekeeper").exists());
+
+    env.git(&repo, &["config", "grovekeeper.mode", "memory"]);
+    assert_eq!(env.gk(&["graph_stats", path]).status.code(), Some(0));
+    let output = env
+        .cmd(env!("CARGO_BIN_EXE_grovekeeper"))
+        .args(["graph_stats", "--once", path])
+        .env("GROVEKEEPER_SESSION", "off")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5));
+}

@@ -66,11 +66,53 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
+    /// Graph tools: search the graph by words (args: question, limit).
+    #[command(name = "query_graph")]
+    QueryGraph(ToolArgs),
+    /// Graph tools: one node and its edges (args: id_or_name).
+    #[command(name = "get_node")]
+    GetNode(ToolArgs),
+    /// Graph tools: nodes around a node (args: id, direction, edge_kinds, depth, limit).
+    #[command(name = "get_neighbors")]
+    GetNeighbors(ToolArgs),
+    /// Graph tools: members of a community (args: id_or_node).
+    #[command(name = "get_community")]
+    GetCommunity(ToolArgs),
+    /// Graph tools: the most connected nodes (args: limit).
+    #[command(name = "god_nodes")]
+    GodNodes(ToolArgs),
+    /// Graph tools: counts and build information.
+    #[command(name = "graph_stats")]
+    GraphStats(ToolArgs),
+    /// Graph tools: shortest undirected path (args: from, to, max_depth).
+    #[command(name = "shortest_path")]
+    ShortestPath(ToolArgs),
+    /// Graph tools: import cycles between files.
+    #[command(name = "import_cycles")]
+    ImportCycles(ToolArgs),
+    /// Graph tools: what a change affects (args: paths, since, depth).
+    Affected(ToolArgs),
+    /// Graph tools: source lines of a node (args: id, context).
+    #[command(name = "get_section")]
+    GetSection(ToolArgs),
+    /// Graph tools: compare with another worktree of the clone (args: other_path, limit).
+    Diff(ToolArgs),
     /// Allow or forbid memory notes that are not about this repository.
     GeneralMemory {
         setting: Switch,
         path: Option<PathBuf>,
     },
+}
+
+#[derive(clap::Args)]
+struct ToolArgs {
+    path: PathBuf,
+    /// Treat this one operation as permitted.
+    #[arg(long)]
+    once: bool,
+    /// Tool arguments as a JSON object.
+    #[arg(long)]
+    json: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -195,11 +237,39 @@ fn run(cli: Cli) -> anyhow::Result<u8> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             return Ok(report.state.exit_code());
         }
+        Command::QueryGraph(a) => tool("query_graph", a)?,
+        Command::GetNode(a) => tool("get_node", a)?,
+        Command::GetNeighbors(a) => tool("get_neighbors", a)?,
+        Command::GetCommunity(a) => tool("get_community", a)?,
+        Command::GodNodes(a) => tool("god_nodes", a)?,
+        Command::GraphStats(a) => tool("graph_stats", a)?,
+        Command::ShortestPath(a) => tool("shortest_path", a)?,
+        Command::ImportCycles(a) => tool("import_cycles", a)?,
+        Command::Affected(a) => tool("affected", a)?,
+        Command::GetSection(a) => tool("get_section", a)?,
+        Command::Diff(a) => tool("diff", a)?,
         Command::GeneralMemory { setting, path } => {
             grovekeeper::enable::general_memory(&path_or_cwd(path), matches!(setting, Switch::On))?;
         }
     }
     Ok(0)
+}
+
+/// Run a graph tool and print its answer.
+fn tool(name: &str, args: ToolArgs) -> anyhow::Result<()> {
+    let value = match args.json {
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            anyhow::Error::from(grovekeeper::graph::query::Failure {
+                kind: "bad_args",
+                reason: format!("--json is not valid JSON: {e}"),
+            })
+        })?,
+        None => serde_json::Value::Null,
+    };
+    let session = SessionMode::Default;
+    let answer = grovekeeper::graph::query::run(name, &args.path, value, session, args.once)?;
+    println!("{}", serde_json::to_string_pretty(&answer)?);
+    Ok(())
 }
 
 fn path_or_cwd(path: Option<PathBuf>) -> PathBuf {
@@ -211,7 +281,11 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let denied = error.downcast_ref::<Denied>().is_some();
-            let kind = if denied { "denied" } else { "error" };
+            let kind = match error.downcast_ref::<grovekeeper::graph::query::Failure>() {
+                Some(failure) => failure.kind,
+                None if denied => "denied",
+                None => "error",
+            };
             let report = serde_json::json!({ "error": kind, "reason": format!("{error:#}") });
             eprintln!("{report}");
             if denied {

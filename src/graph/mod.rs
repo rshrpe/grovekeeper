@@ -4,10 +4,11 @@ pub mod analyze;
 pub mod facts;
 pub mod files;
 pub mod lang;
+pub mod query;
 pub mod resolve;
 pub mod store;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use facts::{Cache, FileFacts, Hash, SymbolKind};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,18 @@ use store::{IndexEntry, Stored};
 
 /// Version of the facts and graph formats; a mismatch means rebuild.
 pub const ENGINE_VERSION: u32 = 4;
+
+/// A build gave up because the sources kept changing (queries report it as withheld).
+#[derive(Debug)]
+pub struct SourcesChanged;
+
+impl std::fmt::Display for SourcesChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sources changed during the build; the previous graph was kept")
+    }
+}
+
+impl std::error::Error for SourcesChanged {}
 
 /// Git's racy-timestamp window: a file modified this close to (or after) the
 /// start of the build that indexed it is hashed on every check.
@@ -536,5 +549,5 @@ pub fn ensure(root: &Path, deadline: Option<Instant>) -> Result<EnsureReport> {
             }
         }
     }
-    bail!("sources changed during the build; the previous graph was kept")
+    Err(SourcesChanged.into())
 }
