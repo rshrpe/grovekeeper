@@ -17,7 +17,9 @@ pub fn base(variable: &str, default: &str) -> Result<PathBuf> {
 }
 
 pub fn home() -> Result<PathBuf> {
-    std::env::home_dir().filter(|p| p.is_absolute()).context("cannot determine the home directory")
+    std::env::home_dir()
+        .filter(|p| p.is_absolute())
+        .context("cannot determine the home directory")
 }
 
 /// Create `path` (parents with default mode) and make the final directory `0700`,
@@ -48,16 +50,26 @@ pub fn data_dir() -> Result<PathBuf> {
 /// `durable` also syncs the file and its directory.
 pub fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> Result<()> {
     let target = if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        path.canonicalize().with_context(|| format!("cannot resolve link {}", path.display()))?
+        path.canonicalize()
+            .with_context(|| format!("cannot resolve link {}", path.display()))?
     } else {
         path.to_path_buf()
     };
     let dir = target.parent().context("path has no parent directory")?;
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let name = target.file_name().context("path has no file name")?.to_string_lossy();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let name = target
+        .file_name()
+        .context("path has no file name")?
+        .to_string_lossy();
     let temp = dir.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
     let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
         file.write_all(bytes)?;
         if durable {
             file.sync_all()?;

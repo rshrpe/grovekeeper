@@ -50,13 +50,18 @@ fn location(raw: &str, what: &str) -> Result<PathBuf> {
 }
 
 fn table<'a>(value: &'a toml::Value, name: &str, file: &Path) -> Result<&'a toml::Table> {
-    value.as_table().with_context(|| format!("{}: {name}: must be a table", file.display()))
+    value
+        .as_table()
+        .with_context(|| format!("{}: {name}: must be a table", file.display()))
 }
 
 pub fn load() -> Result<Config> {
     let file = path()?;
     let mut config = Config {
-        memory_vault: Located { value: state::base("XDG_DATA_HOME", ".local/share")?.join("grovekeeper/vault"), source: Source::Default },
+        memory_vault: Located {
+            value: state::base("XDG_DATA_HOME", ".local/share")?.join("grovekeeper/vault"),
+            source: Source::Default,
+        },
         metrics_enabled: true,
         metrics_gh: true,
         extra_setup_paths: Vec::new(),
@@ -64,8 +69,11 @@ pub fn load() -> Result<Config> {
     };
     match std::fs::metadata(&file) {
         Ok(meta) if meta.is_file() => {
-            let text = std::fs::read_to_string(&file).with_context(|| format!("{}: cannot read config", file.display()))?;
-            let data: toml::Table = text.parse().with_context(|| format!("{}: invalid TOML", file.display()))?;
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("{}: cannot read config", file.display()))?;
+            let data: toml::Table = text
+                .parse()
+                .with_context(|| format!("{}: invalid TOML", file.display()))?;
             apply(&mut config, &data, &file)?;
         }
         Ok(_) => bail!("{}: config is not a regular file", file.display()),
@@ -78,7 +86,10 @@ pub fn load() -> Result<Config> {
     }
     if let Some(raw) = std::env::var_os("GROVEKEEPER_MEMORY_VAULT").filter(|v| !v.is_empty()) {
         let raw = raw.to_string_lossy();
-        config.memory_vault = Located { value: location(&raw, "GROVEKEEPER_MEMORY_VAULT")?, source: Source::Environment };
+        config.memory_vault = Located {
+            value: location(&raw, "GROVEKEEPER_MEMORY_VAULT")?,
+            source: Source::Environment,
+        };
     }
     Ok(config)
 }
@@ -97,15 +108,33 @@ fn apply(config: &mut Config, data: &toml::Table, file: &Path) -> Result<()> {
             let name = format!("{section}.{key}");
             match name.as_str() {
                 "paths.memory_vault" => {
-                    let raw = value.as_str().filter(|s| !s.is_empty()).with_context(|| format!("{}: must be a non-empty string", at(&name)))?;
-                    config.memory_vault = Located { value: location(raw, &at(&name))?, source: Source::Config };
+                    let raw = value
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .with_context(|| format!("{}: must be a non-empty string", at(&name)))?;
+                    config.memory_vault = Located {
+                        value: location(raw, &at(&name))?,
+                        source: Source::Config,
+                    };
                 }
-                "metrics.enabled" => config.metrics_enabled = value.as_bool().with_context(|| format!("{}: must be true or false", at(&name)))?,
-                "metrics.gh" => config.metrics_gh = value.as_bool().with_context(|| format!("{}: must be true or false", at(&name)))?,
+                "metrics.enabled" => {
+                    config.metrics_enabled = value
+                        .as_bool()
+                        .with_context(|| format!("{}: must be true or false", at(&name)))?
+                }
+                "metrics.gh" => {
+                    config.metrics_gh = value
+                        .as_bool()
+                        .with_context(|| format!("{}: must be true or false", at(&name)))?
+                }
                 "setup.extra_paths" => {
-                    let items = value.as_array().with_context(|| format!("{}: must be a list of paths", at(&name)))?;
+                    let items = value
+                        .as_array()
+                        .with_context(|| format!("{}: must be a list of paths", at(&name)))?;
                     for item in items {
-                        let raw = item.as_str().with_context(|| format!("{}: must be a list of paths", at(&name)))?;
+                        let raw = item
+                            .as_str()
+                            .with_context(|| format!("{}: must be a list of paths", at(&name)))?;
                         config.extra_setup_paths.push(location(raw, &at(&name))?);
                     }
                 }
