@@ -832,6 +832,9 @@ pub fn dispatch(state: &Path, hook: &str, args: &[OsString], started: Instant) -
         if !state.is_absolute() {
             bail!("invalid owned hook state path");
         }
+        // The manifest records canonical paths; a caller may reach the same
+        // directory through a symlink (macOS temp dirs live under /private).
+        let state = &state.canonicalize()?;
         let (manifest, previous) = load(state)?;
         if previous.is_some() {
             bail!(
