@@ -1,279 +1,227 @@
 # grovekeeper
 
-Consent-gated, per-worktree [Graphify](https://pypi.org/project/graphifyy/) code graphs and shared Obsidian project memory for coding agents. One managed CLI (`graphify-worktree`) and MCP server (`graphify-worktree-mcp`) are shared by Claude Code, Codex, OMP (oh-my-pi) and Antigravity CLI (`agy`), together with a skill (`skills/worktree-knowledge/SKILL.md`) that tells each agent when it may use them.
+Code graphs, project memory and session metrics for coding agents, kept on your machine and switched on one repository at a time.
 
-grovekeeper is the project and package name. The interfaces your agents use keep their descriptive names: the `worktree-knowledge` skill, the `graphify-worktree` commands, the `graphify` MCP server and the `WORKTREE_KNOWLEDGE_*` variables.
+`grovekeeper` is a single binary. It is the command-line tool, the MCP server your agents call (`grovekeeper mcp`), the optional Git hooks, and the installer that registers it with your agent harnesses.
 
-It wraps upstream Graphify rather than replacing it. What it adds:
+## What it does
 
-- **Opt-in per repository.** Nothing is scanned, built, exported or recalled until the user picks a mode for the repository.
-- **One graph per worktree, never stale.** Every query checks a full content fingerprint (plus HEAD, branch, scope and Graphify version). It rebuilds under a per-worktree lock when needed and withholds the answer if sources or consent change while it runs. A rebuild is staged in a scratch directory and only a completed, re-verified extraction replaces the owned artifacts, so a failed build keeps the last good graph.
-- **Structural extraction only.** `GRAPHIFY_BACKEND=none` is forced, so ambient API keys can never turn on LLM extraction or labelling.
-- **Optional session-start recall.** Claude Code, Codex and Antigravity can inject a short list of accepted memory titles when a session starts, only in `obsidian` mode and silently otherwise (`WORKTREE_KNOWLEDGE_SESSION_RECALL=1 ./install.sh`).
-- **Optional pre-tool nudge.** Before searches and source reads, Claude Code and Codex (not OMP or Antigravity) can get a short, capped suggestion to try the managed graph tools. It appears only where graph use is allowed, is never a block, and is silent otherwise (`WORKTREE_KNOWLEDGE_NUDGE=1 ./install.sh`).
-- **Generated vs authored knowledge stay apart.** Each worktree exports to its own generated vault. Durable decisions, facts and lessons live as Markdown notes in an authored vault, and are saved only with explicit user approval, with provenance-preserving accept/supersede and no delete.
-- **Protected exports, recoverable retirement.** Each export records exactly which generated files it owns, so re-exports never overwrite authored notes, settings or edited generated files. After a linked worktree is provably removed, `graphify-worktree retire` can move only its unchanged generated files into a restorable quarantine. It is report-only unless separately authorized, and it runs only when a command or coordinator invokes it.
+- **A code graph per worktree.** Each Git worktree gets a graph of its files, classes, functions and methods with their imports, calls, inheritance and type uses, parsed with tree-sitter. Agents ask it structural questions: where is this defined, what calls it, what does a change affect, how do two worktrees differ. Every query first brings the graph up to date from the current files, uncommitted edits included, and a result is withheld if sources or consent change while it runs. Parsed facts are cached by content and shared by all worktrees of a clone, so a new worktree's first query reuses them.
+- **Project memory.** In `memory` mode, agents can search and read decisions, facts and lessons kept as Markdown notes in a vault, and save, accept, supersede or verify a note only after you approve that exact change. Notes are never deleted. The vault is plain Markdown; [Obsidian](https://obsidian.md) is a good viewer but is not required.
+- **Session metrics.** For enabled repositories, grovekeeper reads the harnesses' own session files and keeps counts only (tokens, turns, tool calls and errors, checks run, edited file extensions), per session and per branch, so you can compare how sessions went. Prompts and code are never stored, and locations outside enabled repositories only as hashes. See [PRIVACY.md](PRIVACY.md) for everything it reads and keeps, including the copies of your harness configuration files that `install` keeps for undo.
+- **Opt-in at every level.** Installing enables no repository. Each repository is off until you choose `graph` or `memory`, and a single session can opt out. Session-start recall, the pre-tool nudge and Git hooks are separate opt-ins.
 
-## Prerequisites
+Languages: Java, Python, TypeScript, TSX, JavaScript, Astro, C and Rust.
 
-- macOS or Linux for graphs and memory (POSIX `fcntl` locks and Git hook shims; `export --open` is macOS-tested). Retirement currently requires Linux's `/etc/machine-id`; an absent host identity fails closed.
-- Python ≥ 3.11.5 (uv installs 3.12 by default)
-- Git ≥ 2.31 (`rev-parse --path-format=absolute`); retirement requires Git ≥ 2.36 for NUL-delimited worktree enumeration.
-- [uv](https://docs.astral.sh/uv/)
-- For Obsidian features: [Obsidian](https://obsidian.md) with its native CLI enabled (the CLI is expected at `~/.local/bin/obsidian` unless `obsidian_cli` in the [configuration file](#configuration) or `WORKTREE_KNOWLEDGE_OBSIDIAN_CLI` says otherwise)
-- At least one of Claude Code, Codex, OMP or Antigravity CLI
+## Platforms and harnesses
+
+- Linux and macOS, on x86_64 and arm64. Windows is not supported. The Linux release builds are made on Ubuntu 22.04 and need a glibc-based distribution with glibc 2.35 or newer; on older glibc they fail with `GLIBC_2.xx not found`, and on musl distributions such as Alpine they do not run. There, build with `cargo install` (below).
+- Git 2.31 or newer.
+- Agent harnesses: Claude Code, Codex CLI, OMP (oh-my-pi) and Antigravity CLI. `grovekeeper install` sets up each one it finds under your home directory.
+
+| | Claude Code | Codex | OMP | Antigravity |
+|---|---|---|---|---|
+| Graph and memory tools (MCP) | yes | yes | yes | yes |
+| Rules block | yes | yes | yes | yes |
+| Session metrics | yes | yes | yes, collected by another harness's hook or `metrics collect` | no (its records have no working directory) |
+| Session-start recall (`--recall`) | yes | yes | no (it runs no shell-command hooks) | yes |
+| Pre-tool nudge (`--nudge`) | yes | yes | no | no (its pre-tool hooks cannot add advice) |
+
+Optional: [`gh`](https://cli.github.com), logged in, adds pull request data to the metrics of repositories hosted on GitHub. It is the only network use; `[metrics] gh = false` turns it off.
 
 ## Install
 
+With the release installer:
+
 ```sh
-git clone <this repository> ~/src/grovekeeper
-cd ~/src/grovekeeper
-./install.sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/rshrpe/grovekeeper/releases/latest/download/grovekeeper-installer.sh | sh
 ```
 
-See [INSTALL.md](INSTALL.md) for exactly what the installer changes, backups, verification, upgrades and uninstalling. The skill is linked from the checkout, so keep the checkout where you installed it from.
+What the script does, plainly:
 
-## Consent model
+- It downloads the archive for your platform from the latest GitHub release and checks it against the SHA-256 checksum written into the script. The check runs only if the `sha256sum` command exists; otherwise the script prints that it is skipping the check and installs anyway. A Mac without `sha256sum` therefore gets no check: use the manual route below.
+- It puts `grovekeeper` in `~/.cargo/bin` (`$CARGO_HOME/bin` if you set `CARGO_HOME`).
+- **If that directory is not already on your `PATH`, it edits your shell profiles.** It writes `~/.cargo/env` and `~/.cargo/env.fish`, and adds a line that sources `~/.cargo/env` to `~/.profile`, to whichever of `~/.bashrc`, `~/.bash_profile` and `~/.bash_login` exist, and to `~/.zshrc` (or `~/.zshenv`). It also creates `~/.config/fish/conf.d/grovekeeper.env.fish`, even if you do not use fish. To prevent all of this, run it as `... | GROVEKEEPER_NO_MODIFY_PATH=1 sh` and add the directory to `PATH` yourself.
+- **It records the install in `~/.config/grovekeeper/grovekeeper-receipt.json`** (under `$XDG_CONFIG_HOME` if set): the install directory, the version and the GitHub repository it came from. grovekeeper itself never reads it. To skip it, run the script with `GROVEKEEPER_DISABLE_UPDATE=1` as well.
 
-| Mode | Graph queries/builds | Obsidian memory and exports |
-|---|---|---|
-| unconfigured (default) | no | no |
-| `off` | no | no |
-| `graph` | yes | no |
-| `obsidian` | yes | yes |
+Then open a new shell (or run `. ~/.cargo/env`) so `grovekeeper` is on your `PATH` before the next step.
 
-- The mode is saved as `harness.knowledgeMode` in the repository's common Git config (`graphify-worktree configure MODE PATH`). All worktrees and all four harnesses share it, and independent clones choose separately. Global config, includes, worktree-specific config, old graphs and existing vaults never imply consent.
-- **Session opt-out** (`HARNESS_KNOWLEDGE_MODE=off`, or the MCP tool `knowledge_session` with `mode: off`) disables everything for that process without changing the saved mode.
-- **One-off permission** (`--once` on the CLI, `allow_once: true` on MCP calls) allows exactly one operation even when the saved mode is `off` or unconfigured. It never overrides session opt-out and never repairs an invalid preference.
-- Memory writes additionally require `confirmed: true` plus a description of the user's actual approval. There is no delete: superseded notes keep their content and audit history.
+To read the script first, download it and run it with `sh`. Or take the archive and its `.sha256` file for your platform from the [releases page](https://github.com/rshrpe/grovekeeper/releases), check it with `sha256sum -c` on Linux or `shasum -a 256 -c` on macOS, and unpack it wherever you like.
 
-The skill is an operational guard on the managed tools, not a filesystem sandbox. It relies on the agent following the installed instructions.
+Or build it with Cargo (Rust 1.95 or newer and a C compiler):
 
-## Things to know before sharing a vault
+```sh
+cargo install --locked --git https://github.com/rshrpe/grovekeeper
+```
 
-- **Memory identity is per clone and per machine.** A repository's memory namespace is derived from the absolute path of its common Git directory. Worktrees of one clone share notes. A second clone, or the same repository at a different path or on another machine, gets a separate namespace. If two engineers sync one Engineering vault, each sees the other's notes rejected as "belongs to another repository".
-- **Git hooks reference the installed environment.** `graphify-worktree hooks install` (explicit, per repository) writes shims under `.git/graphify-worktree-hooks` for the four event hooks and for the hooks your original hooks directory already has. They call this tool's Python and its `hooks.py` by absolute path. If the uv tool environment disappears or moves, or its Python minor version changes, the shims fall back to running only your original hook: Git keeps working, but graph invalidation hints stop until you run `hooks install` again. Hooks added to your original directory after installation are not forwarded until you re-run `hooks install`; `hooks status` lists them as `unforwarded`. **If the repository itself moves or is renamed,** Git looks for hooks at the old absolute path, finds none and runs none of them, your own included. `hooks status` then reports `relocated` (exit 1); run `hooks install` to re-home the shims (your original hooks run again) or `hooks uninstall` to restore your original setting. Installs made by earlier versions shim every hook and have no fallback, so reinstall them with `hooks uninstall` then `hooks install`.
-- Upstream versions are pinned exactly (`graphifyy[mcp,sql]==0.9.124`, `mcp==2.3.0`). Some upstream APIs this package uses are private, so graph commands and the MCP server refuse to start on any other version. `recall`, `nudge`, `doctor`, `--version` and the metadata-only `retire` commands skip that check.
+Each release archive holds the binary, this README, [PRIVACY.md](PRIVACY.md), the [LICENSE](LICENSE) and `THIRD_PARTY_LICENSES.md`.
+
+## Set up your agents
+
+```sh
+grovekeeper install --dry-run      # show every change, write nothing
+grovekeeper install                # register with every harness found
+grovekeeper install --recall --nudge
+```
+
+For each harness it finds (or only those named with `--harness claude,codex,omp,antigravity`), `install`:
+
+- writes the skill to `~/.local/share/grovekeeper/skills/grovekeeper/SKILL.md` and links it into the harness's skill directory where it has one (`~/.claude/skills/`, and `~/.codex/skills/` if that exists);
+- adds a short block between `<!-- grovekeeper:start -->` and `<!-- grovekeeper:end -->` markers to the harness's rules file (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.omp/agent/RULES.md`, `~/.gemini/AGENTS.md`). A rules file that is a symlink is edited at its target, once even when several harnesses share it;
+- registers the MCP server `grovekeeper` (Claude Code through `claude mcp add-json --scope user`, Codex in `~/.codex/config.toml`, OMP in `~/.omp/agent/mcp.json`, Antigravity in `~/.gemini/config/mcp_config.json`);
+- adds its hook entries (Claude Code `~/.claude/settings.json`, Codex `~/.codex/hooks.json`, Antigravity `~/.gemini/config/hooks.json`). By default these are a session-start hook and, for Claude Code, a session-end hook that record metrics. `--recall` makes the session-start hook also list accepted memory titles in `memory`-mode repositories. `--nudge` adds a pre-tool hook that suggests the graph tools when an agent searches source by hand. `--no-metrics` leaves out the metrics part: the session-start hook is then installed only with `--recall` (as `session-start --no-metrics`), and the session-end hook not at all.
+
+It changes only its own block, server entry, hook entries and links. JSON keeps its key order and indentation, and TOML its formatting and comments. Before changing a file it saves a copy under `~/.local/state/grovekeeper/backups/` (the last five runs are kept). It writes nothing into your projects and enables no repository. Running it again with the same options changes nothing.
+
+**`install` is declarative: the hook entries follow the options of each run.** Running `grovekeeper install` without `--recall` or `--nudge` removes those hooks if an earlier run added them, and prints `removed: …` for each. Always pass the options you want to keep.
+
+Things `install` cannot do for you, which it prints when they apply:
+
+- **OMP:** add `~/.local/share/grovekeeper/skills` to `skills.customDirectories` in `~/.omp/agent/config.yml` so OMP finds the skill.
+- **Codex:** run `/hooks` in Codex once and trust the new hooks; Codex skips hooks it does not trust.
+- **Claude Code without the `claude` command on `PATH`:** run the printed `claude mcp add-json` command yourself.
+- **A rules file whose grovekeeper markers are damaged** (one is missing, doubled or out of order) is left untouched with a note. Fix the markers by hand and run `install` again.
+
+Restart running agent sessions afterwards so they load the skill and the MCP server.
+
+## Enable a repository
+
+```sh
+cd your/repository
+grovekeeper enable graph           # code graph and session metrics
+grovekeeper enable memory          # the same, plus project memory
+grovekeeper enable graph --hooks   # also install Git hooks (below)
+grovekeeper enable off             # turn it off again
+```
+
+| Mode | Code graph | Session metrics | Project memory |
+|---|---|---|---|
+| not set (default) | no | no | no |
+| `off` | no | no | no |
+| `graph` | yes | yes | no |
+| `memory` | yes | yes | yes |
+
+- The mode is saved as `grovekeeper.mode` in the repository's own Git config, so every worktree of the clone and every harness shares it. A separate clone decides separately. Global Git config and includes are never read for it.
+- `enable` prints in plain words what it turns on. For `graph` and `memory` it imports the repository's past sessions for metrics right away, with progress; `--no-backfill` skips that.
+- The graph is written to `.grovekeeper/` in each worktree. That folder holds a `.gitignore` of `*`, so it is never committed and no ignore file of yours is edited. The shared fact cache goes to `grovekeeper/` in the common Git directory (`.git/grovekeeper/` in a normal clone). To leave a subtree out of the graph, list it in `.grovekeeperignore` at the worktree root, in `.gitignore` syntax. Files over 1 MiB and files that do not parse appear as nodes without contents.
+- `enable off` removes the repository's graphs, fact cache and Git hooks and stops recording metrics. Metrics already recorded are kept until you run `grovekeeper metrics forget --repo PATH`.
+- `grovekeeper general-memory on|off` allows or forbids, for this repository, memory notes shared by all repositories (`General/Memory/` in the vault). It is off by default.
+
+**Git hooks** (`--hooks`) keep graphs current after `git checkout`, `git worktree add`, `git merge` and rebases, so the next query has little to do. Without them, the first query after such a change brings the graph up to date instead. The hooks point `core.hooksPath` at shims in `.git/grovekeeper/hooks/` that also run the hooks the repository already had, including a hooks path set by tools such as Husky or Lefthook. They never delay Git by more than 2 seconds, and if the `grovekeeper` binary is missing they run only your original hooks. `grovekeeper hooks status` shows whether they work. A hook you add to the repository after `--hooks` is forwarded only once you run `grovekeeper enable <mode> --hooks` again (`hooks status` lists it under `unforwarded`); the same command repairs the shims after the repository moved. To remove the hooks, run `grovekeeper enable off` (which also removes the graphs, which rebuild) and enable again without `--hooks`.
+
+**One session or one operation.** `GROVEKEEPER_SESSION=off` in an agent's environment, or the MCP tool `knowledge_session` with `{"mode": "off"}`, turns graph, memory and metrics off for that session without changing the saved mode. `--once` on a command (`allow_once` on an MCP call) permits a single graph or memory operation in a repository that is off or not set. It never overrides a session that is off.
+
+## Using it by hand
+
+Your agents follow the skill; you rarely need these. Commands work on the repository containing the current directory unless you give a path. Most print JSON; `enable` prints plain lines, `doctor` prints text (JSON with `--json`) and `metrics evidence` prints Markdown.
+
+```sh
+grovekeeper policy                 # the consent decision for this repository
+grovekeeper status                 # graph fresh, stale or missing (exit 0, 3, 4; 5 denied)
+grovekeeper ensure                 # bring the graph up to date
+grovekeeper query_graph . --json '{"question": "session parser"}'
+grovekeeper affected . --json '{"since": "origin/main"}'    # what a branch's changes affect
+grovekeeper memory search --json '{"query": "retry policy"}'
+grovekeeper dashboard              # an Obsidian Bases view of this repository's notes
+grovekeeper metrics summary        # recorded sessions, totals and medians per harness
+grovekeeper metrics evidence --path . --branch my-branch   # one Markdown row per session
+grovekeeper metrics collect        # read new session files now (and refresh PR data with gh)
+grovekeeper config                 # the effective configuration and where each value came from
+grovekeeper doctor                 # how everything is set up, and what looks wrong
+grovekeeper --help
+```
+
+The graph tools are `query_graph`, `get_node`, `get_neighbors`, `get_community`, `god_nodes`, `graph_stats`, `shortest_path`, `import_cycles`, `affected`, `get_section` and `diff`, and each needs the worktree path. The memory actions are `search`, `get`, `save`, `accept`, `supersede`, `verify` and `lint`. `grovekeeper --help` lists their arguments, and the skill describes them in full. Errors print `{"error": kind, "reason": text}` and exit non-zero.
 
 ## Configuration
 
-The three machine-specific locations live in one persistent file read by every process (direct CLI, session-start recall and the MCP server of each harness):
+Optional, in `~/.config/grovekeeper/config.toml` (`$XDG_CONFIG_HOME/grovekeeper/config.toml`). grovekeeper never writes this file, and every key is optional:
 
 ```toml
-# ~/.config/grovekeeper/config.toml  ($XDG_CONFIG_HOME/grovekeeper/config.toml when XDG_CONFIG_HOME is absolute)
 [paths]
-memory_vault = "~/Documents/Obsidian/Engineering"
-graph_vault_root = "~/Documents/Obsidian/Graphify"
-obsidian_cli = "~/.local/bin/obsidian"
+memory_vault = "~/Notes/Engineering"   # default: ~/.local/share/grovekeeper/vault
+
+[metrics]
+enabled = true    # false: record no session metrics anywhere, and leave out the metrics hooks at the next install
+gh = true         # false: never call gh; pull request fields stay empty
+
+[setup]
+extra_paths = ["~/notes/agent-workflow.md"]   # more instruction or skill files whose versions are tracked
 ```
 
-Each location resolves at call time, in this order: a nonempty `WORKTREE_KNOWLEDGE_*` environment variable, then the `[paths]` key, then the built-in default. An empty variable counts as unset.
+- Paths must be absolute or start with `~/`.
+- Unknown keys are reported as notices by `grovekeeper config` and `doctor`, not errors. This covers 0.1's `graph_vault_root` and `obsidian_cli`, which are no longer used.
+- Malformed TOML, a value of the wrong type, or a config path that is not a regular file is an error, never a reason to pick another vault.
+- The environment variable `GROVEKEEPER_MEMORY_VAULT`, when set and not empty, overrides `memory_vault`.
 
-| TOML key | Environment override | Default | Used for |
-|---|---|---|---|
-| `graph_vault_root` | `WORKTREE_KNOWLEDGE_GRAPH_VAULT_ROOT` | `~/Obsidian/Graphify` | Parent of generated per-worktree vaults (`export`) |
-| `memory_vault` | `WORKTREE_KNOWLEDGE_MEMORY_VAULT` | `~/Obsidian/Engineering` | Authored vault for `Projects/<repo>/Memory` notes |
-| `obsidian_cli` | `WORKTREE_KNOWLEDGE_OBSIDIAN_CLI` | `~/.local/bin/obsidian` | Native Obsidian CLI for `export --open` |
+Other environment variables: `GROVEKEEPER_SESSION=off` opts the process and its session out. The standard `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` (absolute paths only) move grovekeeper's configuration, its state (default `~/.local/state/grovekeeper`) and its data (default `~/.local/share/grovekeeper`).
 
-- A missing file is normal: defaults (or environment overrides) apply. Every key is optional.
-- The file is an error, never a reason to quietly pick another vault, when it is malformed TOML, has a top-level key other than `[paths]` or an unknown key inside it, has a value that is not a nonempty string or is neither absolute nor `~`-prefixed, or is not a regular file (a symlink to a regular file is followed; a dangling symlink or a directory is refused). Commands that need a location then fail with that error.
-- `graphify-worktree doctor` reports the file's path, whether it exists and, for each location, whether its value came from `environment`, `config` or `default`, and lists a broken file under `findings`. It creates nothing and never opens Obsidian.
-- Its bounded `retirement` summary lists up to 50 registered export publication states without touching vaults or creating state. It does not determine retirement eligibility; use `retire reconcile --all --dry-run` for that.
-- Location settings choose paths only. They grant no repository participation, session access, general memory or cleanup permission.
-- Prefer this file to per-harness MCP `env` blocks: an environment variable exported while running `install.sh` is not persisted, and a variable set only for the MCP server leaves the CLI and recall on different paths. A nonempty environment variable still wins in the process that has it.
+## Upgrading
 
-Other variables:
+Install the new binary the way you installed the old one (run the installer again, or `cargo install --locked --git https://github.com/rshrpe/grovekeeper` again). Then re-run `grovekeeper install` **with the same options as before** (`--recall`, `--nudge`, `--no-metrics`, `--harness`). It updates the skill, the rules block, the MCP registration, the hook entries and the Git hook shims of every enabled repository to the new binary. Restart running agent sessions.
 
-| Variable | Default | Used for |
-|---|---|---|
-| `WORKTREE_KNOWLEDGE_SKILL_DIR` | `~/.agents/skills/worktree-knowledge` | Where the installer links the skill (environment only, not a TOML key) |
-| `XDG_STATE_HOME` | `~/.local/state` | Grovekeeper's state directory is its `grovekeeper/`: per-session counters of the optional pre-tool nudge in `nudge/`, and export records, retirement candidates, grants and receipts in `retirement/` (the standard XDG variable; `WORKTREE_KNOWLEDGE_STATE_DIR` was removed) |
-| `WORKTREE_KNOWLEDGE_GENERAL_MEMORY` | unset | Deprecated: use `configure --general-memory` (below). `1` is still honoured while the repository setting is unset |
-| `WORKTREE_KNOWLEDGE_INCREMENTAL` | unset | Deprecated: use `configure --incremental` (below). `1` is still honoured while the repository setting is unset |
-| `HARNESS_KNOWLEDGE_MODE` | `default` | `off` disables knowledge for the process |
-| `WORKTREE_KNOWLEDGE_DEBUG` | unset | `1` prints to stderr the traceback behind a silent `recall`/`nudge` and behind MCP `graph_unavailable`/`memory_operation_failed` results |
+Graphs and fact caches are rebuilt automatically when a new version changes their format. The metrics database is migrated forward, and an older binary refuses a newer database rather than change it.
 
-Path values, in the file or the environment, must be absolute or start with `~`.
+## Upgrading from 0.1 (Python)
 
-Two opt-in features are repository settings, saved like the mode in the common Git config so every worktree, harness and process agrees. `graphify-worktree policy` reports their effective values as `incremental` and `general_memory`:
+0.1 was a Python package (`graphify-worktree`) built on Graphify and uv. 0.2 is a rewrite: graphs are built in-process with tree-sitter, nothing needs Python, uv or Graphify, and the names changed (the command `grovekeeper`, the MCP server `grovekeeper`, the skill `grovekeeper`, the Git config key `grovekeeper.mode`, the session switch `GROVEKEEPER_SESSION`, the graph folder `.grovekeeper/`). 0.2 does not read or remove 0.1's registrations, so remove 0.1 first:
 
-| Setting | Git key | Turns on |
-|---|---|---|
-| `configure --incremental on\|off PATH` | `harness.knowledgeIncremental` | Incremental rebuilds (seeded upstream extract; full on any doubt) |
-| `configure --general-memory on\|off PATH` | `harness.generalMemory` | General-scope lessons in `General/Memory/` for this repository, searched after its own notes |
+1. **Note each repository's 0.1 settings** before removing anything: in each repository, `git config --get harness.knowledgeMode` (`graph` or `obsidian`) and `git config --get harness.generalMemory`. Step 5 needs them, and `grovekeeper doctor` later offers to delete these keys.
+2. **Remove 0.1's Git hooks** in each repository where you installed them: `graphify-worktree hooks uninstall PATH`.
+3. **Run 0.1's `uninstall.sh`** from the `v0.1.0-python` tag: preferably in the 0.1 checkout you installed from, or in a clone of this repository after `git checkout v0.1.0-python -- uninstall.sh`. It needs uv, and it removes 0.1's harness registrations and its uv tool. It removes 0.1's `worktree-knowledge` skill link in your shared skills directory only if the link points into the checkout the script runs from; otherwise delete that link by hand, or agents may keep loading the old skill.
+4. **Install 0.2** as above and run `grovekeeper install`, adding `--recall` and `--nudge` if you used 0.1's session recall or nudge.
+5. **Re-enable each repository:** `grovekeeper enable graph` where 0.1's mode was `graph`, and `grovekeeper enable memory` where it was `obsidian`. Run `grovekeeper general-memory on` where general memory was on.
+6. **Point 0.2 at your vault.** 0.2's default vault is `~/.local/share/grovekeeper/vault`, not 0.1's `~/Obsidian/Engineering`. If you used 0.1's default, set `[paths] memory_vault = "~/Obsidian/Engineering"`; a `memory_vault` key already in your configuration file keeps working (the `WORKTREE_KNOWLEDGE_*` variables are no longer read). Existing notes are read as they are: the note format and each repository's notes folder are unchanged.
 
-**Migrating from the variables:** run `graphify-worktree configure --incremental on PATH` (or `--general-memory on`) in each repository that relied on them, then remove the variable. While a repository's key is unset, the variable still counts for one more release, and `policy` lists it under `deprecated_environment`.
+What 0.1 leaves behind, which 0.2 does not use: `graphify-out/` folders in your worktrees, `harness.*` keys in repositories' Git config, the `graphify-out/` line in your global Git ignore file, 0.1's generated vaults, and its `retirement/` records and `backups/` in `~/.local/state/grovekeeper/` and `~/.local/share/grovekeeper/`. `grovekeeper doctor` run in a repository lists that repository's leftovers with the command to remove each. Make sure a `graphify-out/` folder holds nothing you want to keep before deleting it.
 
-## Usage
-
-The agents follow `skills/worktree-knowledge/SKILL.md`. By hand:
+## Uninstalling
 
 ```sh
-graphify-worktree policy .                 # read-only consent check
-graphify-worktree configure graph .        # save a mode for the repository
-graphify-worktree configure --incremental on .   # a setting; never changes the mode
-graphify-worktree ensure .                 # build or reuse a fresh graph
-graphify-worktree status .                 # 0 fresh, 3 stale, 4 missing, 5 denied
-graphify-worktree diff ../main .           # structural differences between two worktrees' graphs
-graphify-worktree export . --open          # obsidian mode: generated vault
-graphify-worktree export . --wiki          # ... plus upstream's wiki articles in _graphify-worktree/wiki/
-graphify-worktree memory search . --query "retry policy"
-graphify-worktree recall .                 # what the optional session-start hook injects (obsidian mode only)
-graphify-worktree dashboard .              # obsidian mode: Obsidian Bases view of this repository's memory notes
-graphify-worktree learning save-result . --input-file result.json   # upstream work memory, needs approval
-graphify-worktree --version               # grovekeeper and installed vs pinned upstream versions
-graphify-worktree doctor .                # read-only health report: versions, config file, vaults, harness registrations, hooks, settings
-graphify-worktree retire reconcile --all --dry-run   # read-only: which removed worktrees' exports could be retired
-graphify-worktree --help
+grovekeeper uninstall              # undo install and remove the Git hooks of every enabled repository
+grovekeeper uninstall --purge      # also turn grovekeeper off everywhere and delete its data
 ```
 
-## Generated exports and retirement
+`uninstall` restores each harness file that `install` changed byte for byte if nothing else changed it since, and otherwise removes only grovekeeper's block, server entry and hook entries from it. It removes the skill and its links, and the Git hooks of every enabled repository. If a step fails it carries on with the others, reports each failure, and exits non-zero at the end; fix the cause and run it again. Without `--purge`, repositories stay enabled (it prints the `grovekeeper enable off` command for each) and recorded data stays.
 
-### Export ownership
+`--purge` also turns grovekeeper off in every enabled repository (removing graphs, caches and `grovekeeper.*` Git config keys) and deletes what 0.2 created in `~/.local/state/grovekeeper/` and `~/.local/share/grovekeeper/`: the registry, the install manifest with its copies of your harness files as they were before install, the backups, the metrics database with its opt-out markers, and the skill. It does this only if every other step succeeded.
 
-Every export incarnation of a worktree gets an export UUID, independent of folder and branch names, and a record outside the checkout at `$XDG_STATE_HOME/grovekeeper/retirement/exports/<EXPORT_UUID>/record.json` (default state home: `~/.local/state`). The record holds the worktree, common Git and administrative directory paths with their directory identities (including the worktree's parent directory), this host's identity, the vault path, the exported generation, relative directory paths, and the relative path, size and SHA-256 of every generated file. The vault's marker carries the same inventory as `export_manifest`; the code-graph provenance schema is unchanged.
+- It **never deletes the memory vault**, wherever it is, and it keeps your configuration file.
+- Any other entry in those directories is kept and named, with the command to delete it. That includes `nudge/` in the state directory (0.1 and 0.2 write the same files there) and 0.1's `retirement/` and `backups/`, so the directories may remain.
+- A repository you had already turned `off` keeps `grovekeeper.mode = off` in its Git config; remove it with `git config --unset grovekeeper.mode` in that repository.
+- Purge deletes the opt-out markers. [PRIVACY.md](PRIVACY.md) explains what that means if you install again later.
 
-- Notes, Canvas, report and optional wiki are rendered into private staging first and inventoried there.
-- An existing destination file is replaced or pruned only if it still has the bytes of a previous trusted export. A generated file you edited, or an unowned file at a generated path, blocks the export instead of being overwritten. Authored notes and `.obsidian` settings in the vault are left alone.
-- Files are replaced individually and atomically, with a durable transaction record; the vault as a whole is not one atomic transaction. An interrupted publication stays recorded as incomplete and is never eligible for retirement.
-- Exports made before this release have no inventory. Re-exporting one adopts only files byte-identical to the freshly generated output; if any generated path holds different bytes, the export is refused and nothing there is overwritten. Older generated files the new export does not produce stay in place, unowned. An old export that is never re-exported has no record, so retirement never touches it.
+Last, delete the binary (`uninstall` prints its path and these leftovers; use `cargo uninstall grovekeeper` if you installed it with Cargo). If you used the release installer:
 
-### Retirement commands
+- If it edited your shell profiles, remove the line that sources `~/.cargo/env` from them and delete `~/.config/fish/conf.d/grovekeeper.env.fish`. `~/.cargo/env` and `~/.cargo/env.fish` stay; keep them if other programs in `~/.cargo/bin` (for example a rustup install) use them, otherwise delete them too.
+- Delete its install record `~/.config/grovekeeper/grovekeeper-receipt.json`, and then the directory if it is empty (`--purge` keeps the configuration directory).
 
-```text
-graphify-worktree retire prepare WORKTREE [--dry-run | --apply]
-    [--local-data-approval FILE]
-graphify-worktree retire reconcile (--candidate EXPORT_UUID | --all)
-    [--grant GRANT_UUID]
-    [--dry-run | --apply --plan-sha256 DIGEST [--confirmation TEXT]]
-graphify-worktree retire restore --candidate EXPORT_UUID
-    [--dry-run | --apply --plan-sha256 DIGEST --confirmation TEXT]
-graphify-worktree retire policy show (REPO_PATH | --grant GRANT_UUID)
-graphify-worktree retire policy grant REPO_PATH --export-root ABSOLUTE_ROOT
-    [--dry-run | --apply --plan-sha256 DIGEST --confirmation TEXT]
-graphify-worktree retire policy revoke --grant GRANT_UUID [--dry-run | --apply]
-```
-
-- Every command previews by default and a preview creates no files, locks, records or quarantine. `--dry-run` and `--apply` are mutually exclusive.
-- `reconcile --all --apply` is rejected. An apply names one export UUID and the exact `plan_sha256` of its current preview, authorized by exactly one of `--grant` or the preview's `required_confirmation` passed as `--confirmation`. On a preview, `--grant` only filters the scope.
-- `restore` and `policy grant` always need the previewed digest and confirmation to apply. Repeating `--export-root` covers several roots in one grant; widening a grant's scope needs a new one.
-- The `retire` commands read metadata, files and Git only, so they skip the Graphify/MCP version-pin check. They still refuse when the session is off (`HARNESS_KNOWLEDGE_MODE=off`, exit 5). They do not need the repository's knowledge mode.
-- Exit codes: a reconcile preview can exit 0 even when candidates are blocked, so read each candidate's state. Operation errors (including an unknown grant) and blocked prepare guards exit 1, as do applied blocked or partial operations; usage errors exit 2, policy denials 5, and interruptions 130 with the journal or lifecycle state to resume from (no graph is discarded).
-
-### Two independent permissions
-
-| Permission | Enforced by | Covers | Never covers |
-|---|---|---|---|
-| Worktree removal policy | The coordinator | Removing clean, inactive, positively integrated linked worktrees of this clone through Orca, including Orca's safe local-branch deletion attempt | Force flags, remote branches, dirty or untracked files, the main worktree, live workers |
-| Generated-export grant | Grovekeeper (`retire policy grant`) | Moving unchanged manifest-owned generated files of retired worktrees under the granted roots into recoverable quarantine; stored at `retirement/grants/<GRANT_UUID>.json`, bound to this host, the clone's common Git directory and the explicit roots | Edited or unowned files, whole-vault deletion, other clones or hosts |
-
-Neither permission implies the other, and neither authorizes memory writes, acceptance or promotion into the authored vault, or loss of a worktree's local learning. Enrolling a repository and the location settings grant neither. The default is report-only: support for a standing grant does not create one. Every apply rechecks the grant, scope, session, readiness, plan digest and current file hashes under the lifecycle lock, and its receipt records the grant digest or approval reference, the plan and each file's outcome. Revoking a grant stops later operations and resumptions; it does not undo moves already made.
-
-### Before a worktree is removed
-
-`graphify-out/` is not only cache: `memory/`, `reflections/LESSONS.md` and the learning overlay hold approved local results that exist nowhere else. `retire prepare WORKTREE --apply` records the checkout (paths, directory identities including its parent, host) as a candidate and inventories local learning and unknown files under `graphify-out/` by path, type, size and hash, not content. It never removes or rebuilds anything.
-
-- It exits 1 while the guard or a blocker stands, which stops a pre-removal hook: unreadable or unsafe entries, the main worktree, or nonempty learning or unknown data without an approval.
-- `--local-data-approval FILE` takes JSON `{"inventory_sha256": …, "decision": "discard" | "retained", "approval_reference": …, "retained_at": …}` (`retained_at` only, and required, for `retained`, which is checked against a verified copy outside the worktree). The approval is bound to that inventory digest, so new data invalidates it. An export grant never substitutes for it.
-- The guard covers `graphify-out/` only. The coordinator still checks the whole checkout (dirty, untracked and needed ignored files, unsaved buffers, active workers and unresolved children), quiesces writers and rechecks immediately before removal.
-
-The coordinator, not Grovekeeper, proves integration into a freshly resolved `origin/main`: for a merge or fast-forward, the exact reviewed head must be an ancestor; for a squash or rebase, authoritative merged-review evidence must match the repository, base, reviewed head and resulting commit. A closed PR, a deleted branch, task completion, idle time or a successful `git branch -d` is not proof. Grovekeeper never fetches, prunes, deletes branches or worktrees, stops workers or schedules merges.
-
-### Proof of retirement
-
-`reconcile` decides from the recorded identities and the current Git and filesystem state, not from events. An export becomes eligible only when the original worktree path is absent under its recorded, still accessible and unchanged parent directory; the saved common Git directory is accessible and is the same directory; Git no longer registers the worktree or holds its administrative directory; and the vault marker carries the recorded manifest. An existing or partially removed checkout, a reused path, a moved worktree, an unavailable mount or common directory, a changed common directory or another host blocks it.
-
-The parent directory's identity is what turns absence into proof:
-
-- **New exports** record it, so their worktree can be retired even without a `prepare` candidate (for example after a skipped archive hook or a removal from Orca's UI). The preview then warns `local graphify-out learning was not inventoried`: nothing checked that worktree's local learning before it was removed.
-- **Exports recorded before the parent was saved** gain it at their next completed export of the same, still existing worktree. One that is neither re-exported nor prepared with `retire prepare --apply` before removal stays blocked as `parent_identity_unrecorded`; absence alone never makes it eligible.
-- If a worktree was removed despite a blocked preparation guard, reconciliation warns that protection of its local learning was not approved. External export quarantine cannot recover lost checkout-local data.
-- Reusing a checkout path or replacing its vault directory blocks automatic retirement and re-export. Preserve the old export and resolve it manually; use a distinct worktree path for a new incarnation rather than weakening the identity checks.
-
-### Quarantine and recovery limits
-
-Only unchanged owned generated files move, into a sibling `.grovekeeper-quarantine/<EXPORT_UUID>/<OPERATION_UUID>/` on the same filesystem, with an operation journal written before any move and a receipt after. Edited generated files, custom notes and `.obsidian` stay where they are. There is no recursive deletion, no cross-device copy-and-delete and no timed purge.
-
-- A retry tells source-only, already quarantined, duplicate or conflicting, and unexpectedly missing files apart; it stops on racing writes and never reports unexplained loss as success. POSIX locks are advisory, not a defence against another program running as the same user.
-- Afterwards only verified-owned empty directories are removed, bottom-up with `rmdir`, including the export root if it is truly empty. Leftover notes or settings keep their directory and are reported. Obsidian's vault registration list is never edited; remove a stale registration in Obsidian.
-- Quarantine keeps the bytes and their disk space. Deleting them for good is a separate, explicit decision.
-- `retire restore` puts back only recorded quarantined files and owned empty directories, never over an existing path, and never recreates a Git worktree. A restored export can be quarantined again only with `--confirmation`, not by a standing grant.
-- Revoking a grant or rolling back the code does not restore moved files; use `retire restore`.
-
-### Orca integration and timing
-
-The repository's `orca.yaml` provisions each Orca-created worktree and prepares it before removal:
-
-```yaml
-setupAgentStartupPolicy: wait-for-setup
-scripts:
-  setup: uv sync --frozen --python 3.12
-  archive: graphify-worktree retire prepare . --apply
-```
-
-Use it only once the installed `graphify-worktree` has the `retire` commands, and confirm that Orca-created terminals resolve that executable and trust the hook. The archive hook runs before Orca stops workers and can be skipped, so it records candidates and early blockers only. Do not share `graphify-out` or `.venv` through Orca's shared-directory settings: each checkout keeps its own graph and environment.
-
-The development workflow (`~/.agents/development-workflow.md`) is harness-neutral: whichever of Claude Code, Codex, OMP or Antigravity coordinates a run performs the same reconciliation at the same boundaries (startup or resume, after a completed worktree removal, and at task completion). It runs the read-only preview for enrolled repositories when the command is installed:
+## Troubleshooting
 
 ```sh
-graphify-worktree retire reconcile --all --dry-run
+grovekeeper doctor            # in the repository in question
+grovekeeper doctor --json     # the same, for an issue report
 ```
 
-and applies eligible plans one export at a time only under a recorded, approved, matching grant. Export-time records make worktrees whose archive hook was skipped, or that were removed in Orca's UI, visible at the next reconciliation. An Orca `worktree.removed` event can mean forget-only and is never treated as proof.
+`doctor` changes nothing. It reports the version and binary; the configuration and where each value came from; each harness's rules block, MCP registration, hook entries and skill links; the repository's mode, Git hooks and graph state; the enabled repositories; and the metrics database with the last collection. Problems are listed under `findings`, each with what to do. For example:
 
-**Timing:** there is no daemon, scheduler or background service. Nothing runs while every coordinator is closed; cleanup waits for the next boundary of whichever coordinator runs next, however long that is. A standing grant authorizes moves; it does not schedule them.
+- An MCP server or hook runs a binary that no longer exists, or not this one: re-run `grovekeeper install` with your usual options.
+- The rules markers are damaged: fix them by hand.
+- Git hooks stopped working because the repository moved: run `grovekeeper enable <mode> --hooks` in it. Because another tool reset `core.hooksPath`: run `grovekeeper enable off` first (the graphs and caches are deleted and rebuild), then `grovekeeper enable <mode>` with or without `--hooks`.
+- "session line(s) not recognised": a harness changed its session format. Please open an issue with the `doctor --json` output. It holds counts and paths, not session content; check the paths before you post it.
 
-## Development
+If a tool answers `denied`, run `grovekeeper policy`: the repository is off or not set, or the session opted out.
+
+## Building and contributing
 
 ```sh
-uv sync                             # .venv with the pinned dependencies and pytest
-uv run pytest -m "not integration"  # unit tests, ~10 s
-uv run pytest                       # plus smokes and CLI tests under a disposable HOME, ~1 min
-PY="$(uv tool dir)/grovekeeper/bin/python"
-"$PY" tests/smoke/smoke.py            # graph/policy integration smoke
-"$PY" tests/smoke/memory_smoke.py     # memory integration smoke
-"$PY" tests/smoke/lifecycle_smoke.py  # MCP lifecycle and Git hooks smoke
-tests/e2e/install_uninstall.sh        # install.sh/uninstall.sh under a disposable HOME (as CI)
+cargo build --release --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo deny check
 ```
 
-The smokes use the executables next to the Python running them (override with `GRAPHIFY_WORKTREE_BIN`). They create disposable repositories and write vaults only to a disposable directory.
-
-Layout:
-
-```
-src/graphify_worktree/
-  cli.py              graphify-worktree entry point: prints every JSON result, maps errors to exit codes
-  mcp_server.py       graphify-worktree-mcp: consent-gated proxy of upstream tools + memory
-  policy.py           harness.knowledgeMode, session opt-out, one-off permission
-  errors.py           KnowledgeError hierarchy and exit-code table
-  gitutil.py          the only Git runner; RepoIdentity shared by vaults and memory
-  settings.py         locations: environment, then ~/.config/grovekeeper/config.toml, then defaults; state directory
-  upstream.py         the only module importing graphify/mcp; version pins
-  artifacts.py        owned files under graphify-out/, lock, provenance, vault path
-  freshness.py        Generation, content snapshot, classify(), inspect()
-  extract.py          Graphify structural extraction and report into scratch
-  publish.py          refresh: verify and publish a new generation
-  incremental.py      opt-in incremental rebuilds: seed, plan, full on any doubt
-  guard.py            guarded_graph/ensure: fresh graph in, result withheld if anything moved
-  diff.py             compare two worktrees' fresh graphs by node id
-  doctor.py           read-only installation report (`graphify-worktree doctor`)
-  obsidian_export.py  generated vault export and `export --open`
-  export_state.py     export UUIDs, ownership records, staged hash-checked publication, grants
-  retirement.py       `retire`: prepare, reconcile, quarantine, restore, policy
-  recall.py           session-start hook: accepted memory titles, silent unless obsidian mode
-  dashboard.py        generated Obsidian Bases view (Memory.base) of one repository's memory
-  nudge.py            pre-tool hook: capped, advisory graph suggestion, silent unless graph consent
-  learning.py         upstream save-result/reflect work memory behind the graph gates
-  memory/schema.py    the memory action registry (validation, CLI, MCP schemas)
-  memory/store.py     note format and safe file I/O
-  memory/service.py   search/get/save/accept/supersede
-  hooks.py            opt-in Git hook chaining and generation invalidation
-  harness.py          installer logic for Claude Code, Codex, OMP and Antigravity
-harness/worktree-knowledge.md   single source for every harness rule snippet
-orca.yaml                       Orca setup and pre-removal (archive) scripts for this repository's worktrees
-skills/worktree-knowledge/      the agent skill
-tests/                          pytest unit and integration tests; tests/smoke: integration smokes
-```
+Releases are built by [`dist`](https://github.com/axodotdev/cargo-dist) when a version tag such as `v0.2.0` is pushed: archives for the four targets with SHA-256 checksums, the shell installer, and `THIRD_PARTY_LICENSES.md` generated with [`cargo-about`](https://github.com/EmbarkStudios/cargo-about). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

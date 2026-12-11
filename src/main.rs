@@ -463,6 +463,10 @@ fn metrics(action: MetricsAction) -> anyhow::Result<()> {
     use grovekeeper::metrics;
     let mut store = metrics::store::Store::open()?;
     let value = match action {
+        MetricsAction::Collect { .. } if !metrics::enabled()? => serde_json::json!({
+            "disabled": metrics::DISABLED,
+            "note": "nothing was read, recorded or reported",
+        }),
         MetricsAction::Collect { paths } => {
             let opts = metrics::CollectOpts {
                 paths: (!paths.is_empty()).then_some(paths),
@@ -507,7 +511,18 @@ fn metrics(action: MetricsAction) -> anyhow::Result<()> {
             let key = grovekeeper::git::common_dir(&root)?
                 .to_string_lossy()
                 .into_owned();
-            metrics::workitems::refresh(&mut store, &key, grovekeeper::config::load()?.metrics_gh)?;
+            if metrics::enabled()? {
+                metrics::workitems::refresh(
+                    &mut store,
+                    &key,
+                    grovekeeper::config::load()?.metrics_gh,
+                )?;
+            } else {
+                eprintln!(
+                    "grovekeeper: {}; showing what was recorded, without refreshing",
+                    metrics::DISABLED
+                );
+            }
             print!("{}", metrics::workitems::evidence(&store, &key, &branch)?);
             return Ok(());
         }

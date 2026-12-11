@@ -255,24 +255,18 @@ pub fn uninstall(purge: bool) -> Result<()> {
     // Printed on every exit, the early ones included.
     match hooks::current_bin() {
         Ok(bin) => {
-            let bin_dir = bin.parent().unwrap_or(Path::new("/"));
             println!(
                 "to remove the program: rm {} (or `cargo uninstall grovekeeper` if you installed it with cargo)",
                 shell_quote(&bin.to_string_lossy())
             );
-            println!(
-                "if the release installer put {} on PATH, it added a line to your shell profile \
-                 (~/.profile, ~/.bashrc, ~/.bash_profile, ~/.zshrc or ~/.config/fish/conf.d/) that sources \
-                 an `env` file there; delete that line unless other programs in that directory need it",
-                bin_dir.display()
-            );
+            println!("{}", installer_leftovers(bin.parent()));
         }
-        Err(error) => println!(
-            "to remove the program: delete the grovekeeper binary (its path is unknown: {error:#}); \
-             if the release installer put it on PATH, also delete the line it added to your shell \
-             profile (~/.profile, ~/.bashrc, ~/.bash_profile, ~/.zshrc or ~/.config/fish/conf.d/) \
-             that sources an `env` file in that directory"
-        ),
+        Err(error) => {
+            println!(
+                "to remove the program: delete the grovekeeper binary (its path is unknown: {error:#})"
+            );
+            println!("{}", installer_leftovers(None));
+        }
     }
     let failures = result?;
     if failures > 0 {
@@ -281,6 +275,36 @@ pub fn uninstall(purge: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// What the release installer may have left besides the binary in `bin_dir`:
+/// its env scripts (`$CARGO_HOME/env` when it installed into `$CARGO_HOME/bin`,
+/// else `env.sh` in grovekeeper's config directory), the lines sourcing them in
+/// shell profiles, its fish file and its install receipt.
+fn installer_leftovers(bin_dir: Option<&Path>) -> String {
+    let home = state::home().unwrap_or_else(|_| PathBuf::from("~"));
+    let config_dir = config::path()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| home.join(".config/grovekeeper"));
+    let env = match bin_dir {
+        Some(dir) if dir.file_name().is_some_and(|name| name == "bin") => {
+            dir.parent().unwrap_or(dir).join("env")
+        }
+        Some(_) => config_dir.join("env.sh"),
+        None => home.join(".cargo/env"),
+    };
+    let fish = home.join(".config/fish/conf.d/grovekeeper.env.fish");
+    let on_path = bin_dir.map_or("its directory".to_string(), |dir| dir.display().to_string());
+    format!(
+        "if the release installer put {on_path} on PATH, delete the line sourcing {env} from \
+         ~/.profile, ~/.bashrc, ~/.bash_profile, ~/.bash_login, ~/.zshrc or ~/.zshenv, and the file {fish}; \
+         {env} and {env}.fish can go too unless other programs there use them. \
+         Its install record {receipt}, if present, can be deleted",
+        env = env.display(),
+        fish = fish.display(),
+        receipt = config_dir.join("grovekeeper-receipt.json").display(),
+    )
 }
 
 /// Every uninstall step; the number that failed and were warned about.

@@ -610,9 +610,18 @@ fn sessions<'a>(
     Ok(found)
 }
 
+/// Why a metrics operation did nothing.
+pub const DISABLED: &str = "metrics are disabled ([metrics] enabled = false)";
+
+/// `[metrics] enabled`: whether anything may be collected, recorded, refreshed
+/// or reported. Every recording path asks this; reading and deleting do not.
+pub fn enabled() -> Result<bool> {
+    Ok(config::load()?.metrics_enabled)
+}
+
 pub fn collect(store: &mut Store, opts: CollectOpts) -> Result<CollectReport> {
     let mut report = CollectReport::default();
-    if !config::load()?.metrics_enabled {
+    if !enabled()? {
         return Ok(report);
     }
     let parsers = parsers();
@@ -960,6 +969,12 @@ pub fn record_event(
     payload: &serde_json::Value,
     mode: SessionMode,
 ) -> Result<serde_json::Value> {
+    if !enabled()? {
+        return Ok(serde_json::json!({
+            "recorded": null,
+            "reason": format!("{DISABLED}; nothing was recorded"),
+        }));
+    }
     let policy = policy::require_graph(path, mode, false)?;
     let repo = crate::memory::Repo::of(&policy.worktree_root)?;
     let branch = match (&branch, &session) {

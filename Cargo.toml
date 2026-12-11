@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 description = "Per-worktree code graphs, memory vault tools and session metrics for coding agents"
+repository = "https://github.com/rshrpe/grovekeeper"
 
 [lib]
 name = "grovekeeper"
@@ -42,3 +43,8 @@ tree-sitter-typescript = "0.23.2"
 
 [dev-dependencies]
 tempfile = "3"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

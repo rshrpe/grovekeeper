@@ -305,6 +305,9 @@ fn review_threads(owner: &str, name: &str, number: u64) -> Option<u64> {
 /// `use_gh`, a GitHub remote and a working `gh`) its pull requests. Returns the
 /// number of work items. A repository whose directory is gone keeps its items.
 pub fn refresh(store: &mut Store, repo_key: &str, use_gh: bool) -> Result<usize> {
+    if !super::enabled()? {
+        return Ok(0);
+    }
     let common = Path::new(repo_key);
     if !common.is_dir()
         || !matches!(
@@ -449,6 +452,9 @@ pub fn refresh(store: &mut Store, repo_key: &str, use_gh: bool) -> Result<usize>
 
 /// Refresh every repository with recorded sessions.
 pub fn refresh_all(store: &mut Store) -> Result<usize> {
+    if !super::enabled()? {
+        return Ok(0);
+    }
     let use_gh = config::load()?.metrics_gh;
     let keys: BTreeSet<String> = store.sessions()?.into_iter().map(|s| s.repo_key).collect();
     let mut total = 0;

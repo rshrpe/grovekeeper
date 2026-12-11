@@ -2,7 +2,38 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.2.0] - Unreleased
+
+A rewrite in Rust: one `grovekeeper` binary replaces the Python package. It does not read 0.1's names or registrations; README's "Upgrading from 0.1 (Python)" lists the steps.
+
+### Changed
+- **One binary, no Python.** `grovekeeper` is the CLI, the MCP server (`grovekeeper mcp`, stdio), the Git hook dispatcher, the harness hook commands and the installer. Python, uv and Graphify are no longer used. The skill, rules block and hook shim are embedded, so `grovekeeper install` works from a downloaded binary.
+- **New names throughout:** command `grovekeeper` (was `graphify-worktree` and `graphify-worktree-mcp`), MCP server `grovekeeper` (was `graphify`), skill `grovekeeper` (was `worktree-knowledge`), Git config `grovekeeper.mode` and `grovekeeper.generalMemory` (were `harness.knowledgeMode` and `harness.generalMemory`), session opt-out `GROVEKEEPER_SESSION=off` (was `HARNESS_KNOWLEDGE_MODE=off`), graph folder `.grovekeeper/` (was `graphify-out/`), Git hook shims in `<common Git dir>/grovekeeper/hooks/`.
+- **Mode `memory` replaces `obsidian`.** The vault is plain Markdown; Obsidian is a viewer, not a requirement. The note format and each repository's notes folder are unchanged, so existing vaults keep working.
+- **`enable off|graph|memory [PATH]` replaces `configure`.** It prints what it turns on, imports the repository's past sessions for metrics (`--no-backfill` skips that), and installs Git hooks only with `--hooks`. `enable off` removes the repository's graphs, fact cache and hooks; recorded metrics stay until `metrics forget`. `general-memory on|off` replaces `configure --general-memory`.
+- **The graph is built in-process with tree-sitter** (Java, Python, TypeScript, TSX, JavaScript, Astro, C, Rust). Per-file facts are cached by content hash in the clone's common Git directory and shared by all its worktrees, so a new worktree's first query builds its graph from the cache; every update is incremental, and `configure --incremental` is gone. Freshness compares the file set and content (stat data, hashing only what changed); HEAD and branch are shown, not compared. A file over 1 MiB, one that does not parse, or one whose parse takes over 200 ms stays a file node without contents. References that resolve to nothing in the repository are dropped and counted as `unresolved`.
+- **Subtrees are excluded with `.grovekeeperignore`** (gitignore syntax) instead of `--scope`.
+- **Git hooks act on `post-checkout`, `post-merge` and `post-rewrite`** (`post-commit` is ignored), run `ensure` within 2 seconds, start no background work, and run only the original hook when the binary is missing.
+- **`get_pr_impact` is `affected` with `since: <ref>`.**
+- **Configuration:** `[paths] memory_vault` (default now `$XDG_DATA_HOME/grovekeeper/vault`), `[metrics] enabled`, `[metrics] gh` and `[setup] extra_paths`. Unknown keys, including 0.1's `graph_vault_root` and `obsidian_cli`, are notices instead of errors. `GROVEKEEPER_MEMORY_VAULT` is the only location variable; the `WORKTREE_KNOWLEDGE_*` variables are not read.
+- **Installer:** `grovekeeper install [--harness …] [--dry-run] [--recall] [--nudge] [--no-metrics]` replaces `install.sh` and its variables. It plans the whole run before writing, edits only its own marker block, MCP entry, hook entries and skill links, keeps JSON key order and TOML formatting, follows symlinked rules files, and is declarative: hook entries follow each run's options, so a run without `--recall` or `--nudge` removes those hooks (`removed: …`). A rules file with damaged markers is left untouched with a note.
+
+### Added
+- **Session metrics** for repositories in `graph` or `memory` mode, from the harnesses' own session files (Claude Code, Codex, OMP; Antigravity is reported as unsupported): tokens, turns, tool calls and errors, recognised checks and whether their first run passed, edited file extensions and the setup version, per session and per branch, with merge and revert outcomes from Git and, through `gh`, pull request data. Collected at enable, at session start (0.5 s budget), at Claude Code session end and by `grovekeeper metrics collect`. Read with `metrics summary`, `metrics evidence` and the `metrics_summary` MCP tool; events recorded with `metrics record` and `metrics_record`; `metrics forget` deletes. A weekly report is written into the vault for `memory`-mode repositories. Nothing is stored for a session that opted out, and opting out afterwards deletes what was recorded. `[metrics] enabled = false` stops all of it (collection, events, work-item refresh and `gh` calls, weekly reports); recorded data stays readable and deletable.
+- **`grovekeeper uninstall [--purge]`.** Restores each harness file byte for byte when nothing else changed it since install, otherwise removes only grovekeeper's entries; removes Git hooks everywhere; continues past a failed step and exits non-zero at the end. `--purge` turns grovekeeper off everywhere and deletes only what 0.2 created in its state and data directories, keeping other entries (0.1's `retirement/` and `backups/`, `nudge/`) with a note, and never deletes a memory vault.
+- **`grovekeeper doctor [--json]`**: versions, configuration, harness registrations, the repository's mode, hooks and graph, enabled repositories, metrics health, and 0.1 leftovers with the command to remove each.
+- **`PRIVACY.md`**: what is read and stored, where, with which permissions, and how to delete it.
+- **Release pipeline:** `dist` builds archives for x86_64 and arm64 Linux and macOS with SHA-256 checksums and a shell installer, on version tags. Archives include `LICENSE`, `README.md`, `PRIVACY.md` and `THIRD_PARTY_LICENSES.md` (generated with `cargo-about`). CI runs `cargo deny` for licences and advisories.
+
+### Removed
+- Generated Obsidian exports (`export`, `export --open`, `--wiki`), the Obsidian CLI setting and `graph_vault_root`.
+- Export retirement (`retire` and its grants, receipts and quarantine).
+- Upstream work memory (`learning save-result`, `learning reflect`), `list_prs` and `triage_prs`.
+- `WORKTREE_KNOWLEDGE_DEBUG`, `WORKTREE_KNOWLEDGE_SKILL_DIR` and the deprecated `WORKTREE_KNOWLEDGE_GENERAL_MEMORY` and `WORKTREE_KNOWLEDGE_INCREMENTAL` variables.
+
+## [0.1.0-python]
+
+The Python package, tagged `v0.1.0-python`. Entries below are as they were written during its development.
 
 ### Added: Antigravity CLI as a fourth harness
 - **Detected by `~/.gemini`**, skipped when it is absent, like the other harnesses. Claude Code, Codex and OMP wiring is unchanged.

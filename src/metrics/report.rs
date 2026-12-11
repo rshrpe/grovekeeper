@@ -144,6 +144,9 @@ fn write_report(vault: &Path, sub: &Path, text: &str) -> Result<Option<PathBuf>>
 
 /// Write the reports for the last complete ISO week; returns the files written.
 pub fn weekly(store: &Store) -> Result<Vec<PathBuf>> {
+    if !super::enabled()? {
+        return Ok(Vec::new());
+    }
     let today = OffsetDateTime::now_utc().date();
     let (start, end) = last_week(today);
     let from = start.midnight().assume_utc().unix_timestamp();
